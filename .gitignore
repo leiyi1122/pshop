@@ -1,0 +1,14 @@
+# 构建产物
+/target/
+
+# 本地运行/调试产物（含个人配置与日志）
+/dist/
+pshop_crash.log
+**/pshop_crash.log
+pshop.json
+**/pshop.json
+
+# 系统杂项
+.DS_Store
+Thumbs.db
+*.pdb

@@ -1,0 +1,74 @@
+[package]
+name = "pshop"
+version = "0.4.3"
+edition = "2021"
+description = "PShop - 纯本地、高性能的 Windows 截图工具（对标 PixPin 免费版）"
+license = "MIT"
+
+[[bin]]
+name = "pshop"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+# 用 unwind（不再 abort）：窗口过程里 panic 会被 guard_proc 兜住，只让本次消息失败，
+# 不会整进程闪退；同时 panic hook 会把位置写进 pshop_crash.log
+panic = "unwind"
+strip = true
+
+[profile.dev]
+opt-level = 1
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Shell",
+  "Win32_UI_Controls",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Threading",
+  "Win32_System_SystemInformation",
+  "Win32_System_Time",
+  "Win32_System_Console",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Registry",
+  "Win32_System_Ole",
+  "Win32_System_Com",
+  "Win32_UI_Controls_Dialogs",
+  "Win32_Graphics_Printing",
+  "Win32_Security",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_Input"
+] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp", "webp", "jpeg"] }
+ab_glyph = "0.2"
+arboard = "3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[features]
+default = []
+ocr = ["dep:rapidocr-core", "dep:ort", "dep:ndarray"]
+
+[dependencies.rapidocr-core]
+version = "0.3.1"
+optional = true
+default-features = false
+features = ["model-download", "load-dynamic"]
+
+[dependencies.ort]
+version = "=2.0.0-rc.15"
+features = ["load-dynamic", "ndarray"]
+optional = true
+
+[dependencies.ndarray]
+version = "0.17"
+optional = true
