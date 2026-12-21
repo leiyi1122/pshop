@@ -53,7 +53,7 @@ function Draw-Logo($g, [bool]$color, [double]$strokeK, [double]$sizeForK, [strin
   $pen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
   $pen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
 
-  # 取景框用平头笔触，两端另补 45° 斜切三角，形成 PixPin 式的"尖尖"
+  # 取景框用平头笔触，两端另补 45° 斜切三角，形成斜切尖角
   $penF = New-Object System.Drawing.Pen ([System.Drawing.Color]::Black), ([float]$sw)
   $penF.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
   $penF.StartCap = [System.Drawing.Drawing2D.LineCap]::Flat
