@@ -104,6 +104,7 @@ pub enum EditorAction {
     Save,
     Pin,
     Ocr,
+    LongShot,
     ToggleWm,
     Done,
     Close,
@@ -123,6 +124,7 @@ pub enum Hit {
     Save,
     Pin,
     Ocr,
+    Long,
     Wm,
     Done,
     Cancel,
@@ -581,6 +583,7 @@ fn toolbar_layout(max_w: i32, m: &Metrics, show_mosaic_kind: bool) -> (Vec<(RECT
     place(&mut out, &mut x, &mut y, &mut rows, m.btn, Hit::Save);
     place(&mut out, &mut x, &mut y, &mut rows, m.btn, Hit::Pin);
     place(&mut out, &mut x, &mut y, &mut rows, m.btn, Hit::Ocr);
+    place(&mut out, &mut x, &mut y, &mut rows, m.btn, Hit::Long);
     place(&mut out, &mut x, &mut y, &mut rows, m.btn, Hit::Wm);
     let mut right = m.pad_x;
     for (r, _) in &out {
@@ -1398,6 +1401,7 @@ impl Editor {
         let hov_top_bot: ([u8; 3], [u8; 3], f32) = if dark_tb { ([255, 255, 255], [255, 255, 255], 0.18) } else { ([22, 119, 255], [22, 119, 255], 0.12) };
         let can_undo = self.hist_pos > 0;
         let can_redo = self.hist_pos + 1 < self.history.len();
+        let can_long = self.can_long_shot();
         let rr_rad = m.f(10.0);
         // 分组分隔线：同一行里相邻控件间距明显大于普通间距时，在两控件中间画一条细竖线
         let sep_extra = (4.0 * m.sc).round() as i32;
@@ -1507,6 +1511,7 @@ impl Editor {
                         Hit::Save => (Icon::Save, true),
                         Hit::Pin => (Icon::Pin, true),
                         Hit::Ocr => (Icon::Ocr, true),
+                        Hit::Long => (Icon::Scroll, can_long),
                         Hit::Wm => (Icon::Clock, true),
                         _ => (Icon::Select, true),
                     };
@@ -1588,6 +1593,7 @@ impl Editor {
             Hit::Save => ("保存为文件".into(), "Ctrl+S".into()),
             Hit::Pin => ("贴到屏幕".into(), "Ctrl+P".into()),
             Hit::Ocr => ("离线文字识别".into(), "OCR".into()),
+            Hit::Long => ("转为长截图".into(), if self.can_long_shot() { "对当前选区滚动拼接 · Ctrl+L".into() } else { "当前已是长截图".into() }),
             Hit::Wm => ("显示 / 隐藏时间戳".into(), "选择工具下可拖动位置".into()),
             Hit::Done => ("完成".into(), "Enter".into()),
             Hit::Cancel => ("取消".into(), "Esc".into()),
@@ -2124,6 +2130,13 @@ impl Editor {
                 x if x == VK_C as i32 => return Some(EditorAction::Copy),
                 x if x == VK_S as i32 => return Some(EditorAction::Save),
                 x if x == VK_P as i32 => return Some(EditorAction::Pin),
+                x if x == 0x4C => {
+                    // Ctrl+L：按当前选区直接开始长截图
+                    if self.can_long_shot() {
+                        return Some(EditorAction::LongShot);
+                    }
+                    return None;
+                }
                 _ => {}
             }
         }
@@ -2223,6 +2236,12 @@ impl Editor {
             Hit::Save => return Some(EditorAction::Save),
             Hit::Pin => return Some(EditorAction::Pin),
             Hit::Ocr => return Some(EditorAction::Ocr),
+            Hit::Long => {
+                if self.can_long_shot() {
+                    return Some(EditorAction::LongShot);
+                }
+                return None;
+            }
             Hit::Wm => return Some(EditorAction::ToggleWm),
             Hit::Done => return Some(EditorAction::Done),
             Hit::Cancel => return Some(EditorAction::Close),
@@ -2282,6 +2301,11 @@ impl Editor {
             self.text_anchor = p;
             self.draw_frame();
         }
+    }
+
+    /// 是否可以把当前选区直接转为长截图（仅普通截图编辑器可用；长截图结果再过一遍没有意义）
+    pub fn can_long_shot(&self) -> bool {
+        (self.zoom - 1.0).abs() < 0.01
     }
 
     pub fn commit_text(&mut self, cancel: bool) {

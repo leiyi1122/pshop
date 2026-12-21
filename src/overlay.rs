@@ -454,6 +454,26 @@ impl Overlay {
             if vk == VK_ESCAPE as i32 {
                 return Some(OverlayResult::Cancel);
             }
+            // 应用内快捷键：截图选区过程中按 L / F5 直接切到长截图
+            if (vk == 0x4C || vk == VK_F5 as i32) && self.kind == OverlayKind::Region {
+                if self.dragging {
+                    let sel = self.selection_local();
+                    let w = sel.right - sel.left;
+                    let h = sel.bottom - sel.top;
+                    if w >= 8 && h >= 8 {
+                        let (sx, sy) = to_screen(self, sel.left, sel.top);
+                        self.dragging = false;
+                        ReleaseCapture();
+                        return Some(OverlayResult::Scroll(RECT { left: sx, top: sy, right: sx + w, bottom: sy + h }));
+                    }
+                }
+                self.kind = OverlayKind::Scroll;
+                self.dragging = false;
+                self.hover = None;
+                self.hint_patch = None;
+                self.redraw();
+                return None;
+            }
             if (vk == VK_RETURN as i32 || vk == VK_SPACE as i32) && self.kind == OverlayKind::Region {
                 // 复用上次选区
                 if let Some(lr) = self.last_region {
@@ -603,11 +623,11 @@ impl Overlay {
 
     fn apply_hint_patch(&mut self) {
         let hint = match self.kind {
-            OverlayKind::Region => "拖拽框选 · 单击选窗口 · Enter 复用选区 · F1 全屏 · Ctrl+滚轮 放大倍率 · Esc 取消",
+            OverlayKind::Region => "拖拽框选 · 单击选窗口 · L/F5 长截图 · Enter 复用选区 · F1 全屏 · Ctrl+滚轮 放大倍率 · Esc 取消",
             OverlayKind::Window => "移动鼠标高亮窗口 · 单击截取 · Esc 取消",
             OverlayKind::ColorPicker => "单击复制颜色值（HEX / RGB） · Esc 取消",
             OverlayKind::Ruler => "按住拖拽测量像素距离 · Esc 退出",
-            OverlayKind::Scroll => "拖拽选择长截图区域 · Esc 取消",
+            OverlayKind::Scroll => "拖拽选择长截图区域 · 松手开始滚动拼接 · Esc 取消",
         };
         if self.hint_patch.as_ref().map_or(true, |p| p.width() as i32 != self.mw) {
             self.hint_patch = None;

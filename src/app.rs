@@ -596,6 +596,32 @@ pub fn editor_action(act: EditorAction) {
             }
         }
         EditorAction::ToggleWm => editor_toggle_watermark(),
+        EditorAction::LongShot => {
+            let rect = with_app(|a| -> Option<[i32; 4]> {
+                let ed = a.editor.as_ref()?;
+                if !ed.can_long_shot() {
+                    return None;
+                }
+                Some(ed.source_rect)
+            });
+            if let Some(r) = rect {
+                if r[2] >= 8 && r[3] >= 8 {
+                    close_editor();
+                    if with_app(|a| a.scrolling) {
+                        toast("PShop 长截图", "长截图正在进行中，请稍候…");
+                    } else {
+                        scroll::start(windows_sys::Win32::Foundation::RECT {
+                            left: r[0],
+                            top: r[1],
+                            right: r[0] + r[2],
+                            bottom: r[1] + r[3],
+                        });
+                    }
+                } else {
+                    toast("PShop 长截图", "选区太小，请重新框选后再转为长截图");
+                }
+            }
+        }
         EditorAction::Done => {
             let copy = with_app(|a| a.editor.as_ref().map(|e| e.copy_on_done).unwrap_or(false));
             let autosave = with_app(|a| a.settings.auto_save_copy);
