@@ -191,6 +191,67 @@ fn build_card(title: &str, msg: &str, sc: f32, max_text_w: f32) -> RgbaImage {
     img
 }
 
+/// 常驻提示：不自动消失，用于长截图等待用户操作；用 `close_sticky` 关闭
+pub fn show_sticky(title: &str, msg: &str) -> HWND {
+    if title.is_empty() && msg.is_empty() {
+        return core::ptr::null_mut();
+    }
+    unsafe {
+        let old = FindWindowW(win::wide(CLASS_TOAST).as_ptr(), core::ptr::null());
+        if !old.is_null() {
+            DestroyWindow(old);
+        }
+        let sc = crate::app::try_with_app(|a| a.settings.scale()).unwrap_or(1.3).clamp(0.85, 1.75);
+        let (cx, cy) = win::cursor_pos();
+        let mon = win::monitor_at_point(cx, cy);
+        let work_w = (mon.work.right - mon.work.left) as f32;
+        let max_text_w = (work_w * 0.58).min(900.0 * sc).max(220.0 * sc);
+        let img = build_card(title, msg, sc, max_text_w);
+        let total_w = img.width() as i32;
+        let total_h = img.height() as i32;
+        let sh = (13.0 * sc).round() as i32;
+        let card_w = total_w - sh * 2;
+        let card_h = total_h - sh * 2;
+        let rad = (card_h as f32 / 2.0).min(22.0 * sc).max(10.0 * sc);
+        let bgra = ui::card_to_bgra(&img, sh as f32, sh as f32, card_w as f32, card_h as f32, rad, sh as f32);
+        let wx = mon.work.left + (work_w as i32 - total_w) / 2;
+        let wy = mon.work.top + ((34.0 * sc).round() as i32) - sh;
+        let cls = win::wide(CLASS_TOAST);
+        let ttl = win::wide("PShop 提示");
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            cls.as_ptr(),
+            ttl.as_ptr(),
+            WS_POPUP,
+            wx,
+            wy,
+            total_w,
+            total_h,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            win::hinstance(),
+            core::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return core::ptr::null_mut();
+        }
+        let st = Box::new(ToastState { bgra, x: wx, y: wy, w: total_w, h: total_h, start: Instant::now(), hold_ms: 0.0, last_alpha: MAX_ALPHA });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
+        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ToastState;
+        let _ = win::update_layered(hwnd, wx, wy, total_w, total_h, &(*p).bgra, MAX_ALPHA);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        hwnd
+    }
+}
+
+pub fn close_sticky(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_CLOSE, 0, 0);
+        }
+    }
+}
+
 /// 弹出提示：屏幕（光标所在显示器）顶部居中，半透明淡入淡出，很快自动消失
 pub fn show(title: &str, msg: &str) {
     if title.is_empty() && msg.is_empty() {

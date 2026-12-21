@@ -53,7 +53,6 @@ pub struct Overlay {
     pub mw: i32,
     pub mh: i32,
     pub base: RgbaImage,
-    pub base_bgra: Vec<u8>,
     pub dim: RgbaImage,
     pub work: RgbaImage,
     pub cursor: (i32, i32),
@@ -263,7 +262,6 @@ impl Overlay {
             px[3] = 255;
         }
         let work = dim.clone();
-        let base_bgra = imgutil::to_bgra(&base);
         let hwnd = unsafe { win::create_layered_window(CLASS_OVERLAY, "PShop 选区", monitor.rect.left, monitor.rect.top, mw, mh, 0) };
         if hwnd.is_null() {
             return None;
@@ -277,7 +275,6 @@ impl Overlay {
             mw,
             mh,
             base,
-            base_bgra,
             dim,
             work,
             cursor: (cx, cy),
@@ -627,7 +624,7 @@ impl Overlay {
             OverlayKind::Window => "移动鼠标高亮窗口 · 单击截取 · Esc 取消",
             OverlayKind::ColorPicker => "单击复制颜色值（HEX / RGB） · Esc 取消",
             OverlayKind::Ruler => "按住拖拽测量像素距离 · Esc 退出",
-            OverlayKind::Scroll => "拖拽选择长截图区域 · 松手开始滚动拼接 · Esc 取消",
+            OverlayKind::Scroll => "拖拽选择长截图区域 · 松手后自行滚动页面 · Enter 完成 · Esc 取消",
         };
         if self.hint_patch.as_ref().map_or(true, |p| p.width() as i32 != self.mw) {
             self.hint_patch = None;

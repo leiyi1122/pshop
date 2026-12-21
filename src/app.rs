@@ -446,6 +446,7 @@ pub fn complete_overlay(result: OverlayResult) {
         drop(ov);
     }
     let mut handed_to_editor = false;
+    let mut quick_scroll = false;
     match result {
         OverlayResult::Selected(sel) => {
             match with_app(|a| a.settings.after_capture) {
@@ -459,11 +460,14 @@ pub fn complete_overlay(result: OverlayResult) {
             let _ = win::clipboard_set_text(&hex);
             toast("PShop 取色器", &format!("已复制 {}   RGB({}, {}, {})", hex, rgb[0], rgb[1], rgb[2]));
         }
-        OverlayResult::Scroll(rect) => scroll::start(rect),
+        OverlayResult::Scroll(rect) => {
+            quick_scroll = true;
+            scroll::start(rect);
+        }
         OverlayResult::Cancel => {}
     }
-    // 交给就地编辑器时不立刻压缩工作集，避免截屏后第一帧卡顿
-    if !handed_to_editor {
+    // 交给就地编辑器 / 长截图刚起步时不立刻压缩工作集，避免截屏后第一帧卡顿
+    if !handed_to_editor && !quick_scroll {
         trim_memory();
     }
 }
@@ -606,7 +610,7 @@ pub fn editor_action(act: EditorAction) {
             });
             if let Some(r) = rect {
                 if r[2] >= 8 && r[3] >= 8 {
-                    close_editor();
+                    close_editor_ex(false);
                     if with_app(|a| a.scrolling) {
                         toast("PShop 长截图", "长截图正在进行中，请稍候…");
                     } else {
@@ -658,6 +662,11 @@ pub fn take_editor_image() -> Option<(RgbaImage, [i32; 4])> {
 }
 
 pub fn close_editor() {
+    close_editor_ex(true);
+}
+
+/// trim=false：保留工作集不压缩（长截图转场时避免卡顿）
+pub fn close_editor_ex(trim: bool) {
     dbg_log("close_editor");
     if let Some(mut ed) = with_app(|a| a.editor.take()) {
         ed.commit_text(true);
@@ -665,7 +674,9 @@ pub fn close_editor() {
             DestroyWindow(ed.hwnd);
         }
     }
-    trim_memory();
+    if trim {
+        trim_memory();
+    }
 }
 
 pub fn editor_toggle_watermark() {
@@ -899,6 +910,10 @@ use crate::scroll::ScrollMsg;
 
 fn handle_scroll_done(msg: ScrollMsg) {
     with_app(|a| a.scrolling = false);
+    if msg.cancelled {
+        toast("PShop 长截图", "已取消长截图");
+        return;
+    }
     match msg.result {
         Ok(mut img) => {
             let settings = with_app(|a| a.settings.clone());
@@ -1120,7 +1135,10 @@ unsafe extern "system" fn main_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
 // ---------------- 启动 ----------------
 pub fn run() {
     dbg_log(&format!("run args={:?}", std::env::args().collect::<Vec<_>>()));
+    let t_start = std::time::Instant::now();
+    let mark = |label: &str| dbg_log(&format!("startup {:>4}ms {}", t_start.elapsed().as_millis(), label));
     win::set_dpi_aware();
+    mark("dpi");
     unsafe {
         // 单实例
         let mname = win::wide("Local\\PShop_SingleInstance_Mutex");
@@ -1146,6 +1164,7 @@ pub fn run() {
         crate::toast::register();
         scroll::register();
         win::register_class(CLASS_MAIN, main_proc, null_mut());
+        mark("register classes");
         let cls = win::wide(CLASS_MAIN);
         let title = win::wide("PShop");
         let hwnd = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), WS_OVERLAPPED, 0, 0, 0, 0, null_mut(), null_mut(), win::hinstance(), null_mut());
@@ -1153,6 +1172,7 @@ pub fn run() {
             return;
         }
         MAIN_HWND.with(|c| c.set(hwnd as isize));
+        mark("create main window");
         let settings = Settings::load();
         let settings = if !config_path().exists() {
             let _ = settings.save();
@@ -1173,7 +1193,9 @@ pub fn run() {
             });
         });
         tray_add();
+        mark("tray add");
         register_hotkeys();
+        mark("hotkeys");
         // 启动不再弹托盘气泡提示，避免遮挡屏幕内容
         // 调试自启动参数：--screenshot 启动后直接进入截图
         if std::env::args().any(|a| a == "--screenshot") {
@@ -1182,6 +1204,7 @@ pub fn run() {
             PostMessageW(hwnd, WM_APP_CMD, CMD_SETTINGS as WPARAM, 0);
         }
         let mut msg: MSG = std::mem::zeroed();
+        mark("enter message loop");
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

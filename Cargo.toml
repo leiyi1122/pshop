@@ -1,6 +1,6 @@
 [package]
 name = "pshop"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 description = "PShop - 纯本地、高性能的 Windows 截图工具：截图 / 标注 / 贴图 / 离线 OCR / 长截图"
 license = "MIT"

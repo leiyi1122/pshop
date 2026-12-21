@@ -1,13 +1,49 @@
-//! 滚动长截图：在选定区域内自动向下滚轮并逐帧拼接（重叠区域对齐）
+//! 手动滚动长截图：用户自己滚动页面，程序定时抓取选区并逐帧拼接
+//! 操作：滚到底后按 Enter 完成；Esc 取消（键盘用低级钩子全局监听，不抢目标窗口焦点）
 #![allow(non_snake_case)]
 use image::RgbaImage;
-use windows_sys::Win32::Foundation::RECT;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub struct ScrollMsg {
     pub result: Result<RgbaImage, String>,
+    pub cancelled: bool,
 }
 
+/// 0 = 进行中，1 = 用户按 Enter 完成，-1 = 用户按 Esc 取消
+static STOP: AtomicI32 = AtomicI32::new(0);
+
 pub fn register() {}
+
+unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code >= 0 && (wp == WM_KEYDOWN as WPARAM || wp == WM_SYSKEYDOWN as WPARAM) {
+            let kb = &*(lp as *const KBDLLHOOKSTRUCT);
+            if kb.vkCode == VK_RETURN as u32 {
+                STOP.store(1, Ordering::SeqCst);
+                return 1; // 吞掉 Enter，避免同时触发目标窗口的提交/换行
+            }
+            if kb.vkCode == VK_ESCAPE as u32 {
+                STOP.store(-1, Ordering::SeqCst);
+                return 1;
+            }
+        }
+        CallNextHookEx(core::ptr::null_mut(), code, wp, lp)
+    }
+}
+
+unsafe fn pump_messages() {
+    unsafe {
+        let mut msg: MSG = std::mem::zeroed();
+        while PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
 
 pub fn start(rect: RECT) {
     let w = rect.right - rect.left;
@@ -18,14 +54,35 @@ pub fn start(rect: RECT) {
     }
     crate::app::with_app(|a| a.scrolling = true);
     let hwnd_main = crate::app::main_hwnd() as isize;
+    let toast_raw = crate::toast::show_sticky("PShop 长截图", "请自行滚动页面 · 滚到底后按 Enter 完成 · Esc 取消") as isize;
     std::thread::spawn(move || {
-        let res = run_scroll(rect, w, h);
-        let m = Box::new(ScrollMsg { result: res });
+        let (result, cancelled) = run_manual(rect, w, h);
+        crate::toast::close_sticky(toast_raw);
+        let m = Box::new(ScrollMsg { result, cancelled });
         unsafe {
-            windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd_main as _, crate::app::WM_SCROLL_DONE, 0, Box::into_raw(m) as isize);
+            PostMessageW(hwnd_main as _, crate::app::WM_SCROLL_DONE, 0, Box::into_raw(m) as isize);
         }
     });
-    crate::app::toast("PShop 长截图", "开始自动滚动截图，请勿操作鼠标；完成后自动进入编辑器");
+}
+
+fn frames_same(a: &RgbaImage, b: &RgbaImage) -> bool {
+    if a.dimensions() != b.dimensions() {
+        return false;
+    }
+    let x = a.as_raw();
+    let y = b.as_raw();
+    let len = x.len().min(y.len());
+    let mut i = 0usize;
+    while i + 3 < len {
+        if (x[i] as i32 - y[i] as i32).abs() > 4
+            || (x[i + 1] as i32 - y[i + 1] as i32).abs() > 4
+            || (x[i + 2] as i32 - y[i + 2] as i32).abs() > 4
+        {
+            return false;
+        }
+        i += 4;
+    }
+    true
 }
 
 fn row_diff(a: &[u8], b: &[u8], w: usize, x_step: usize) -> u64 {
@@ -35,7 +92,9 @@ fn row_diff(a: &[u8], b: &[u8], w: usize, x_step: usize) -> u64 {
     let mut x = 0;
     while x < w {
         let p = x * 4;
-        let d = (a[p] as i32 - b[p] as i32).abs() + (a[p + 1] as i32 - b[p + 1] as i32).abs() + (a[p + 2] as i32 - b[p + 2] as i32).abs();
+        let d = (a[p] as i32 - b[p] as i32).abs()
+            + (a[p + 1] as i32 - b[p + 1] as i32).abs()
+            + (a[p + 2] as i32 - b[p + 2] as i32).abs();
         sum += d as u64;
         cnt += 1;
         x += x_step;
@@ -64,7 +123,6 @@ fn find_overlap(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
     if max_k == 0 {
         return None;
     }
-    // 粗搜：每隔 k_step 行求一次匹配，再在最优附近细化
     let mut best_k = 0usize;
     let mut best_score = u64::MAX;
     let mut k = 0usize;
@@ -81,7 +139,6 @@ fn find_overlap(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
             y += y_step;
         }
         let avg = score / cnt.max(1);
-        // 偏好靠上的 k（说明新增内容多）
         if avg < best_score {
             best_score = avg;
             best_k = k;
@@ -91,7 +148,6 @@ fn find_overlap(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
         }
         k += step;
     }
-    // 精细搜索
     let lo = best_k.saturating_sub(step);
     let hi = (best_k + step).min(max_k);
     let mut fine_k = best_k;
@@ -120,82 +176,89 @@ fn find_overlap(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
     }
 }
 
-fn run_scroll(rect: RECT, w: i32, h: i32) -> Result<RgbaImage, String> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
-    use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-    let cx = rect.left + w / 2;
-    let cy = rect.top + h / 2;
+/// 手动模式主循环：不移动鼠标、不注入滚轮，只定时抓帧并把新露出的内容拼到下方
+fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
+    STOP.store(0, Ordering::SeqCst);
     unsafe {
-        SetCursorPos(cx, cy);
-    }
-    let first = crate::win::capture_rect(rect.left, rect.top, w, h).ok_or_else(|| "首帧采集失败".to_string())?;
-    let mut stitched = first.clone();
-    let mut last = first;
-    let mut partial_note = false;
-    let max_total_h: u32 = 20000;
-    let mut progress = 0usize;
-    for _step in 0..60 {
-        if stitched.height() >= max_total_h {
-            partial_note = true;
-            break;
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), core::ptr::null_mut(), 0);
+        if hook.is_null() {
+            return (Err("无法监听键盘按键，长截图已取消".into()), false);
         }
-        unsafe {
-            SetCursorPos(cx, cy);
-            mouse_event(MOUSEEVENTF_WHEEL, 0, 0, -(120 * 4), 0);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(420));
-        let Some(frame) = crate::win::capture_rect(rect.left, rect.top, w, h) else {
-            partial_note = true;
-            break;
-        };
-        // 画面没变化 → 已到底
-        let mut same = true;
-        {
-            let a = last.as_raw();
-            let b = frame.as_raw();
-            let mut i = 0usize;
-            let len = a.len().min(b.len());
-            let stride = 4 * 37;
-            while i < len {
-                if (a[i] as i32 - b[i] as i32).abs() > 6 {
-                    same = false;
-                    break;
-                }
-                i += stride;
-            }
-        }
-        if same {
-            break;
-        }
-        match find_overlap(&last, &frame) {
-            Some(k) => {
-                let fh = frame.height();
-                let band = 90u32.min(last.height() / 2).min(fh / 3);
-                let start_row = (k + band).min(fh);
-                if start_row >= fh {
-                    break;
-                }
-                let add_h = fh - start_row;
-                let new_h = stitched.height() + add_h;
-                let mut merged = RgbaImage::new(stitched.width(), new_h);
-                image::imageops::replace(&mut merged, &stitched, 0, 0);
-                let piece = image::imageops::crop_imm(&frame, 0, start_row, frame.width(), add_h).to_image();
-                image::imageops::replace(&mut merged, &piece, 0, stitched.height() as i64);
-                stitched = merged;
-                last = frame;
-                progress += 1;
-            }
+        pump_messages();
+        let first = match crate::win::capture_rect(rect.left, rect.top, w, h) {
+            Some(f) => f,
             None => {
-                // 采样没匹配上：可能是滚动到位（内容不足）或懒加载，停止并保留当前结果
-                partial_note = progress > 0;
+                UnhookWindowsHookEx(hook);
+                return (Err("首帧采集失败".into()), false);
+            }
+        };
+        let mut stitched = first.clone();
+        let mut last = first;
+        let max_total_h: u32 = 20000;
+        let mut progress = 0usize;
+        let mut partial_note = false;
+        let started = Instant::now();
+        let mut last_poll = Instant::now() - Duration::from_millis(200);
+        let mut cancel = false;
+        loop {
+            pump_messages();
+            let st = STOP.load(Ordering::SeqCst);
+            if st == -1 {
+                cancel = true;
                 break;
             }
+            if st == 1 {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(600) {
+                partial_note = true;
+                break;
+            }
+            if last_poll.elapsed() >= Duration::from_millis(160) {
+                last_poll = Instant::now();
+                if stitched.height() >= max_total_h {
+                    partial_note = true;
+                    break;
+                }
+                let Some(frame) = crate::win::capture_rect(rect.left, rect.top, w, h) else {
+                    continue;
+                };
+                if frames_same(&last, &frame) {
+                    continue;
+                }
+                if let Some(k) = find_overlap(&last, &frame) {
+                    let fh = frame.height();
+                    let band = 90u32.min(last.height() / 2).min(fh / 3);
+                    let start_row = (k + band).min(fh);
+                    if start_row >= fh {
+                        continue;
+                    }
+                    let add_h = fh - start_row;
+                    if stitched.height() + add_h > max_total_h {
+                        partial_note = true;
+                        break;
+                    }
+                    let new_h = stitched.height() + add_h;
+                    let mut merged = RgbaImage::new(stitched.width(), new_h);
+                    image::imageops::replace(&mut merged, &stitched, 0, 0);
+                    let piece = image::imageops::crop_imm(&frame, 0, start_row, frame.width(), add_h).to_image();
+                    image::imageops::replace(&mut merged, &piece, 0, stitched.height() as i64);
+                    stitched = merged;
+                    last = frame;
+                    progress += 1;
+                }
+                // 没匹配上（滚得太快/懒加载/滚回上方）：先不追加，等用户继续滚动或调整
+            }
+            std::thread::sleep(Duration::from_millis(12));
         }
+        UnhookWindowsHookEx(hook);
+        if cancel {
+            return (Err(String::new()), true);
+        }
+        if progress == 0 {
+            return (Err("没有检测到新的滚动内容：请先滚动页面，再按 Enter 完成".into()), false);
+        }
+        let _ = partial_note;
+        (Ok(stitched), false)
     }
-    if progress == 0 {
-        return Err("未检测到可拼接的滚动（页面可能已到底部，或该窗口不响应滚轮）".into());
-    }
-    let _ = partial_note;
-    Ok(stitched)
 }
