@@ -12,3 +12,5 @@ pshop.json
 .DS_Store
 Thumbs.db
 *.pdb
+
+*.log
