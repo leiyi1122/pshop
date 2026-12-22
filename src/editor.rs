@@ -1290,6 +1290,14 @@ impl Editor {
     fn draw_selection_feedback(&self, work: &mut RgbaImage) {
         let Some(i) = self.selected else { return };
         let Some(sh) = self.shapes.get(i) else { return };
+        // 箭头：不画矩形框/手柄/标签，只沿箭头轮廓贴一圈白+蓝描边，避免框选范围被误认成新画的矩形
+        if let Shape::Arrow { p0, p1, color, width } = sh {
+            let z = self.zoom;
+            let a = crate::imgutil::Pt::new(self.sel.left as f32 + p0.x * z, self.sel.top as f32 + p0.y * z);
+            let b = crate::imgutil::Pt::new(self.sel.left as f32 + p1.x * z, self.sel.top as f32 + p1.y * z);
+            crate::annotate::draw_arrow_halo(work, a, b, *color, (*width * z).max(1.0), z.max(0.5));
+            return;
+        }
         let (x0, y0, x1, y1) = sh.bbox();
         if x1 <= x0 && y1 <= y0 && !matches!(sh, Shape::Arrow { .. } | Shape::Number { .. }) {
             return;

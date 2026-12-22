@@ -1657,7 +1657,7 @@ dependencies = [
 
 [[package]]
 name = "pshop"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "ab_glyph",
  "arboard",

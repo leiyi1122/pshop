@@ -425,7 +425,8 @@ impl Shape {
 }
 
 /// 箭头：纯色、抗锯齿；杆为圆头粗线，头部是实心飞镖形（后掠两翼 + 内凹缺口），轮廓利落
-fn draw_arrow_styled(img: &mut RgbaImage, p0: Pt, p1: Pt, color: [u8; 3], width: f32) {
+/// grow：轮廓整体外扩的像素数（0 = 本体；>0 用于选中时画贴边描边）
+fn draw_arrow_geom(img: &mut RgbaImage, p0: Pt, p1: Pt, color: [u8; 3], width: f32, grow: f32) {
     let dx = p1.x - p0.x;
     let dy = p1.y - p0.y;
     let len = (dx * dx + dy * dy).sqrt();
@@ -436,20 +437,36 @@ fn draw_arrow_styled(img: &mut RgbaImage, p0: Pt, p1: Pt, color: [u8; 3], width:
     let uy = dy / len;
     let nx = -uy;
     let ny = ux;
-    // 头部长度随机身粗细增长，短箭头按总长收一点
-    let head_len = (width * 5.0 + 4.0).max(17.0).min(len * 0.94);
-    let head_half = head_len * 0.44;
+    // 外扩时尖端沿方向再伸出 grow，头和杆同步加粗
+    let tip = Pt::new(p1.x + ux * grow, p1.y + uy * grow);
+    let w = width + grow * 2.0;
+    let len_e = len + grow;
+    let head_len = (w * 5.0 + 4.0).max(17.0).min(len_e * 0.94);
+    let head_half = head_len * (0.44 + if grow > 0.0 { 0.055 } else { 0.0 });
     let notch = head_len * 0.68;
-    let shaft_w = (width * 1.05).max(1.4);
+    let shaft_w = (w * 1.05).max(1.4);
     // 杆画到缺口内侧一点，保证与头部无缝衔接
-    let shaft_end = Pt::new(p1.x - ux * (head_len * 0.64), p1.y - uy * (head_len * 0.64));
+    let shaft_end = Pt::new(tip.x - ux * (head_len * 0.64), tip.y - uy * (head_len * 0.64));
     imgutil::line(img, p0, shaft_end, color, shaft_w, 1.0);
     // 头部：尖端 → 右翼 → 内凹缺口 → 左翼
-    let tip = p1;
-    let barb_r = Pt::new(p1.x - ux * head_len + nx * head_half, p1.y - uy * head_len + ny * head_half);
-    let back = Pt::new(p1.x - ux * notch, p1.y - uy * notch);
-    let barb_l = Pt::new(p1.x - ux * head_len - nx * head_half, p1.y - uy * head_len - ny * head_half);
+    let barb_r = Pt::new(tip.x - ux * head_len + nx * head_half, tip.y - uy * head_len + ny * head_half);
+    let back = Pt::new(tip.x - ux * notch, tip.y - uy * notch);
+    let barb_l = Pt::new(tip.x - ux * head_len - nx * head_half, tip.y - uy * head_len - ny * head_half);
     imgutil::fill_polygon_aa(img, &[tip, barb_r, back, barb_l], color, 1.0);
+}
+
+fn draw_arrow_styled(img: &mut RgbaImage, p0: Pt, p1: Pt, color: [u8; 3], width: f32) {
+    draw_arrow_geom(img, p0, p1, color, width, 0.0);
+}
+
+/// 选中箭头时的贴边描边：外白内蓝两圈贴着箭头轮廓，不画矩形框
+/// 坐标均为显示坐标；width 为显示线宽，grow 基础宽度随显示缩放传入
+pub fn draw_arrow_halo(img: &mut RgbaImage, p0: Pt, p1: Pt, color: [u8; 3], width: f32, sc: f32) {
+    let outer = (4.0 * sc).max(2.2);
+    let inner = (2.0 * sc).max(1.1);
+    draw_arrow_geom(img, p0, p1, [255, 255, 255], width, outer);
+    draw_arrow_geom(img, p0, p1, crate::ui::ACCENT, width, inner);
+    draw_arrow_geom(img, p0, p1, color, width, 0.0);
 }
 
 fn draw_magnifier(img: &mut RgbaImage, r: RectI, zoom: f32) {
