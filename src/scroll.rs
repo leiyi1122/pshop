@@ -620,7 +620,7 @@ fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
                 partial_note = true;
                 break;
             }
-            if last_poll.elapsed() >= Duration::from_millis(160) {
+            if last_poll.elapsed() >= Duration::from_millis(90) {
                 last_poll = Instant::now();
                 if stitched.height() >= max_total_h {
                     partial_note = true;
@@ -653,8 +653,13 @@ fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
                     stitched = merged;
                     last = frame;
                     progress += 1;
+                } else {
+                    // 没匹配上（滚得太快/懒加载/局部动画）：这一帧不能乱拼，否则会截断卡片或文字叠一起。
+                    // 但必须把基准帧更新到当前画面，否则后续帧和旧基准永远没有重叠，长截图会直接停止拼接。
+                    crate::app::dbg_log("scroll skip frame: no confident match");
+                    partial_note = true;
+                    last = frame;
                 }
-                // 没匹配上（滚得太快/懒加载/滚回上方）：先不追加，等用户继续滚动或调整
             }
             std::thread::sleep(Duration::from_millis(12));
         }
