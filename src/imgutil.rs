@@ -539,6 +539,56 @@ pub fn triangle_fill(img: &mut RgbaImage, a: Pt, b: Pt, c: Pt, rgb: [u8; 3], alp
     }
 }
 
+/// 抗锯齿多边形填充（4×4 超采样 + 奇偶规则，支持凹多边形，用于箭头头部）
+pub fn fill_polygon_aa(img: &mut RgbaImage, pts: &[Pt], rgb: [u8; 3], alpha: f32) {
+    if pts.len() < 3 {
+        return;
+    }
+    let mut minx = f32::MAX;
+    let mut miny = f32::MAX;
+    let mut maxx = f32::MIN;
+    let mut maxy = f32::MIN;
+    for p in pts {
+        minx = minx.min(p.x);
+        miny = miny.min(p.y);
+        maxx = maxx.max(p.x);
+        maxy = maxy.max(p.y);
+    }
+    let (iw, ih) = (img.width() as i32, img.height() as i32);
+    let x0 = (minx.floor() as i32 - 1).max(0);
+    let y0 = (miny.floor() as i32 - 1).max(0);
+    let x1 = (maxx.ceil() as i32 + 1).min(iw);
+    let y1 = (maxy.ceil() as i32 + 1).min(ih);
+    let n = pts.len();
+    for yy in y0..y1 {
+        for xx in x0..x1 {
+            let mut hits = 0u32;
+            for sy in 0..4 {
+                let py = yy as f32 + (sy as f32 + 0.5) / 4.0;
+                for sx in 0..4 {
+                    let px = xx as f32 + (sx as f32 + 0.5) / 4.0;
+                    let mut inside = false;
+                    let mut j = n - 1;
+                    for i in 0..n {
+                        let pi = pts[i];
+                        let pj = pts[j];
+                        if ((pi.y > py) != (pj.y > py)) && (px < (pj.x - pi.x) * (py - pi.y) / (pj.y - pi.y) + pi.x) {
+                            inside = !inside;
+                        }
+                        j = i;
+                    }
+                    if inside {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                blend_cov(img, xx, yy, rgb, hits as f32 / 16.0, alpha);
+            }
+        }
+    }
+}
+
 pub fn arrow(img: &mut RgbaImage, p0: Pt, p1: Pt, rgb: [u8; 3], width: f32, alpha: f32) {
     let dx = p1.x - p0.x;
     let dy = p1.y - p0.y;

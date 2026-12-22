@@ -137,6 +137,8 @@ pub struct Settings {
     pub ui_scale: f32,
     /// 截图编辑器悬浮工具栏 / 确认取消卡的背景色（RGB，固定半透明叠加）
     pub toolbar_bg: [u8; 3],
+    /// 标注默认线条粗细档位（0..4 对应 2 / 3 / 5 / 8 / 12 px），每次进入编辑器都从这里开始
+    pub default_stroke_idx: usize,
 }
 
 /// 界面缩放预设
@@ -168,6 +170,7 @@ impl Default for Settings {
             magnifier_zoom: 8.0,
             ui_scale: 1.3,
             toolbar_bg: [248, 250, 253],
+            default_stroke_idx: 1,
         }
     }
 }

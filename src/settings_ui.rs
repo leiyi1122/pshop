@@ -78,6 +78,7 @@ pub enum Fid {
     Cancel,
     UiScale,
     TbBg,
+    StrokeWidth,
 }
 
 impl Fid {
@@ -382,6 +383,7 @@ fn build_fields(sc: f32, cw: i32, ch: i32) -> Vec<Field> {
     let uy = C4 as f32 + e + 56.0;
     add(Fid::UiScale, FKind::Edit, IN_L as f32, uy, 72.0, cf, "界面缩放 %");
     add(Fid::TbBg, FKind::Button, 150.0, uy, 150.0, cf, "工具栏背景色");
+    add(Fid::StrokeWidth, FKind::Choice, 352.0, uy, 150.0, cf, "默认线条粗细");
     v
 }
 pub fn register() {
@@ -978,6 +980,7 @@ impl SettingsUi {
             Fid::WmPos => WmPos::ALL.iter().map(|p| p.label().to_string()).collect(),
             Fid::WmFont => crate::text::FONT_FAMILIES.iter().map(|s| s.to_string()).collect(),
             Fid::After => vec!["打开标注编辑器".into(), "直接复制到剪贴板".into(), "直接贴到屏幕".into(), "直接保存为文件".into()],
+            Fid::StrokeWidth => ["2 px", "3 px", "5 px", "8 px", "12 px"].iter().map(|s| s.to_string()).collect(),
             _ => Vec::new(),
         }
     }
@@ -997,6 +1000,7 @@ impl SettingsUi {
                 AfterCapture::Pin => 2,
                 AfterCapture::Save => 3,
             },
+            Fid::StrokeWidth => self.draft.default_stroke_idx.min(4),
             _ => 0,
         }
     }
@@ -1047,6 +1051,9 @@ impl SettingsUi {
                     2 => AfterCapture::Pin,
                     _ => AfterCapture::Save,
                 }
+            }
+            Fid::StrokeWidth => {
+                self.draft.default_stroke_idx = idx.min(4);
             }
             _ => {}
         }
@@ -1115,7 +1122,7 @@ impl SettingsUi {
             Fid::WmColor => return Some(SettingAction::PickColor),
             Fid::TbBg => return Some(SettingAction::PickToolbarColor),
             Fid::Browse => return Some(SettingAction::Browse),
-            Fid::WmMode | Fid::WmPos | Fid::WmFont | Fid::After => {
+            Fid::WmMode | Fid::WmPos | Fid::WmFont | Fid::After | Fid::StrokeWidth => {
                 self.collect_edits();
                 self.pending_choice = Some(f.clone());
                 return None;
@@ -1225,7 +1232,7 @@ impl SettingsUi {
         ui::draw_text_l(&mut img, sc_i((IN_L + 4) as f32, sc), (c4 + 26.0) * sc, "界面外观", "微软雅黑", title_fs, ui::TEXT, 1.0);
         ui::draw_text_l(&mut img, sc_i((IN_L + 82) as f32, sc), (c2 + 27.0) * sc, "点输入框后按组合键录制（如 Ctrl+Alt+A），Backspace 清空 = 禁用", "微软雅黑", note_fs, ui::TEXT_MUTED, 1.0);
         ui::draw_text_l(&mut img, sc_i((IN_L + 58) as f32, sc), (c3 + 27.0) * sc, "文件名模板支持 {yyyy}{MM}{dd}{HH}{mm}{ss}{SSS} / {unix}", "微软雅黑", note_fs, ui::TEXT_MUTED, 1.0);
-        ui::draw_text_l(&mut img, sc_i(314.0, sc), (c4 + 77.0) * sc, "改完保存后对菜单 / 设置 / 截图工具栏生效（50–250）", "微软雅黑", note_fs, ui::TEXT_MUTED, 1.0);
+        ui::draw_text_l(&mut img, sc_i(200.0, sc), (c4 + 27.0) * sc, "改完保存后对菜单 / 设置 / 截图工具栏生效（50–250）", "微软雅黑", note_fs, ui::TEXT_MUTED, 1.0);
         // 字段
         for f in &self.fields {
             match f.kind {
@@ -1364,7 +1371,7 @@ impl Drop for SettingsUi {
 fn field_from_i32(v: i32) -> Option<Fid> {
     use Fid::*;
     let all = [
-        WmEnabled, WmAuto, WmStroke, WmMillis, WmTiled, WmMode, WmFmt, WmPrefix, WmSuffix, WmPos, WmOffX, WmOffY, WmFont, WmSize, WmColor, WmOpacity, WmSpacing, HkShot, HkColor, HkRuler, HkScroll, HkPin, Filename, After, SaveDir, Browse, CopyFinish, AutoSave, Reset, Apply, Cancel, UiScale, TbBg,
+        WmEnabled, WmAuto, WmStroke, WmMillis, WmTiled, WmMode, WmFmt, WmPrefix, WmSuffix, WmPos, WmOffX, WmOffY, WmFont, WmSize, WmColor, WmOpacity, WmSpacing, HkShot, HkColor, HkRuler, HkScroll, HkPin, Filename, After, SaveDir, Browse, CopyFinish, AutoSave, Reset, Apply, Cancel, UiScale, TbBg, StrokeWidth,
     ];
     all.iter().copied().find(|x| *x as i32 == v)
 }

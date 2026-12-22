@@ -734,7 +734,7 @@ impl Editor {
             tool: Tool::Rect,
             color: PALETTE[0],
             color_idx: 0,
-            width_idx: 1,
+            width_idx: settings.default_stroke_idx.min(WIDTHS.len() - 1),
             mosaic_mode: MosaicMode::Pixelate,
             mosaic_brush: true,
             text_size: 24.0,
@@ -2023,7 +2023,15 @@ impl Editor {
                         _ => true,
                     };
                     if keep {
+                        let is_sized = matches!(
+                            sh,
+                            Shape::Rect { .. } | Shape::Ellipse { .. } | Shape::Arrow { .. } | Shape::Pen { .. } | Shape::Highlighter { .. } | Shape::MosaicStroke { .. }
+                        );
                         self.shapes.push(sh);
+                        if is_sized {
+                            // 自动选中刚画完的图形：此时调粗细/颜色直接作用于它，不用再切选择工具去点
+                            self.selected = Some(self.shapes.len() - 1);
+                        }
                         self.push_history();
                         self.recompute();
                     } else {
@@ -2206,7 +2214,33 @@ impl Editor {
             Hit::Color(i) => {
                 self.color_idx = i;
                 self.color = PALETTE[i];
-                self.draw_frame();
+                let mut changed = false;
+                if let Some(si) = self.selected {
+                    if let Some(sh) = self.shapes.get_mut(si) {
+                        let col: Option<&mut [u8; 3]> = match sh {
+                            Shape::Rect { color, .. }
+                            | Shape::Ellipse { color, .. }
+                            | Shape::Arrow { color, .. }
+                            | Shape::Pen { color, .. }
+                            | Shape::Highlighter { color, .. }
+                            | Shape::Text { color, .. }
+                            | Shape::Number { color, .. } => Some(color),
+                            _ => None,
+                        };
+                        if let Some(c) = col {
+                            if *c != self.color {
+                                *c = self.color;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                if changed {
+                    self.push_history();
+                    self.recompute();
+                } else {
+                    self.draw_frame();
+                }
             }
             Hit::Width => {
                 self.width_pop_open = !self.width_pop_open;

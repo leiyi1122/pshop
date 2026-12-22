@@ -287,7 +287,10 @@ impl Shape {
         match self {
             Shape::Rect { r, .. } | Shape::Ellipse { r, .. } | Shape::Mosaic { r, .. } | Shape::Spotlight { r } => (r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32),
             Shape::Magnifier { r, .. } => (r.x as f32, r.y as f32, (r.x + r.w) as f32, (r.y + r.h) as f32),
-            Shape::Arrow { p0, p1, .. } => (p0.x.min(p1.x) - 16.0, p0.y.min(p1.y) - 16.0, p0.x.max(p1.x) + 16.0, p0.y.max(p1.y) + 16.0),
+            Shape::Arrow { p0, p1, width, .. } => {
+                let pad = (width * 5.0 + 8.0).max(18.0);
+                (p0.x.min(p1.x) - pad, p0.y.min(p1.y) - pad, p0.x.max(p1.x) + pad, p0.y.max(p1.y) + pad)
+            }
             Shape::Pen { pts, width, .. } | Shape::Highlighter { pts, width, .. } => {
                 let mut x0 = f32::MAX;
                 let mut y0 = f32::MAX;
@@ -421,7 +424,7 @@ impl Shape {
     }
 }
 
-/// 醒目的箭头：纯色粗箭头（无描边/投影）
+/// 箭头：纯色、抗锯齿；杆为圆头粗线，头部是实心飞镖形（后掠两翼 + 内凹缺口），轮廓利落
 fn draw_arrow_styled(img: &mut RgbaImage, p0: Pt, p1: Pt, color: [u8; 3], width: f32) {
     let dx = p1.x - p0.x;
     let dy = p1.y - p0.y;
@@ -433,13 +436,20 @@ fn draw_arrow_styled(img: &mut RgbaImage, p0: Pt, p1: Pt, color: [u8; 3], width:
     let uy = dy / len;
     let nx = -uy;
     let ny = ux;
-    let head_len = (width * 4.6).max(20.0).min(len * 0.55);
-    let head_half = (width * 2.5).max(10.0);
-    let base = Pt::new(p1.x - ux * head_len, p1.y - uy * head_len);
-    let a = Pt::new(base.x + nx * head_half, base.y + ny * head_half);
-    let b = Pt::new(base.x - nx * head_half, base.y - ny * head_half);
-    imgutil::line(img, p0, base, color, width, 1.0);
-    imgutil::triangle_fill(img, p1, a, b, color, 1.0);
+    // 头部长度随机身粗细增长，短箭头按总长收一点
+    let head_len = (width * 5.0 + 4.0).max(17.0).min(len * 0.94);
+    let head_half = head_len * 0.44;
+    let notch = head_len * 0.68;
+    let shaft_w = (width * 1.05).max(1.4);
+    // 杆画到缺口内侧一点，保证与头部无缝衔接
+    let shaft_end = Pt::new(p1.x - ux * (head_len * 0.64), p1.y - uy * (head_len * 0.64));
+    imgutil::line(img, p0, shaft_end, color, shaft_w, 1.0);
+    // 头部：尖端 → 右翼 → 内凹缺口 → 左翼
+    let tip = p1;
+    let barb_r = Pt::new(p1.x - ux * head_len + nx * head_half, p1.y - uy * head_len + ny * head_half);
+    let back = Pt::new(p1.x - ux * notch, p1.y - uy * notch);
+    let barb_l = Pt::new(p1.x - ux * head_len - nx * head_half, p1.y - uy * head_len - ny * head_half);
+    imgutil::fill_polygon_aa(img, &[tip, barb_r, back, barb_l], color, 1.0);
 }
 
 fn draw_magnifier(img: &mut RgbaImage, r: RectI, zoom: f32) {
