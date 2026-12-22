@@ -440,7 +440,7 @@ struct RowSig {
 
 fn build_rowsig(img: &RgbaImage) -> RowSig {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let cols = 32usize.min(w).max(8);
+    let cols = 40usize.min(w).max(8);
     let raw = img.as_raw();
     let mut lum = vec![0u8; h * cols];
     let mut detail = vec![false; h];
@@ -456,7 +456,7 @@ fn build_rowsig(img: &RgbaImage) -> RowSig {
             mn = mn.min(l);
             mx = mx.max(l);
         }
-        detail[y] = mx.saturating_sub(mn) > 14;
+        detail[y] = mx.saturating_sub(mn) > 24;
     }
     RowSig { cols, lum, detail }
 }
@@ -527,11 +527,14 @@ fn find_scroll_delta(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
                 err_sum += avg;
             }
         }
-        if total < 6 || matched < 4 {
+        // 有效性校验：重叠区域内要真的有足够多内容行，且绝大多数都对齐，
+        // 否则滚动太快/内容尚未加载时会把完全无关的两帧硬凑在一起，造成接缝文字叠一块。
+        let min_total = 10usize.max(overlap / 20);
+        if total < min_total || matched < 8 {
             continue;
         }
         let ratio = matched as f32 / total as f32;
-        if delta == 0 && ratio < 0.10 {
+        if ratio < 0.60 {
             continue;
         }
         let mean = err_sum / matched as f32;
@@ -545,11 +548,49 @@ fn find_scroll_delta(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
             best = Some((matched, mean, delta as u32, ratio));
         }
     }
-    match best {
-        Some((_, _, 0, _)) => None, // delta=0 胜出：页面没有真正滚动（只是光标/悬停/滚动条变化）
-        Some((_, _, d, _)) => Some(d),
-        None => None,
+    let (_, _, d, _) = best?;
+    if d == 0 {
+        // 页面没有真正滚动（只是光标/悬停/滚动条变化），不追加
+        return None;
     }
+    // 在候选位移附近做 ±4 行精细校正：文本行抗锯齿时差 1~2 行也可能被粗采样判为“对齐”，
+    // 但接缝会切在字中间导致看起来像文字叠在一块；用更细的平均误差选最准的那一行。
+    let lo = d.saturating_sub(4);
+    let hi = (d + 4).min(max_delta as u32);
+    let mut best_d = d;
+    let mut best_cost = f32::INFINITY;
+    for dd in lo..=hi {
+        let delta = dd as usize;
+        let overlap = h - delta;
+        let mut cost_sum = 0.0f32;
+        let mut cnt = 0usize;
+        for y in 0..overlap {
+            let py = y + delta;
+            if fixed[y] || fixed[py] {
+                continue;
+            }
+            if !sn.detail[y] && !sp.detail[py] {
+                continue;
+            }
+            let mut e = 0u32;
+            let nb = y * cols;
+            let pb = py * cols;
+            for c in 0..cols {
+                e += (sp.lum[pb + c] as i32 - sn.lum[nb + c] as i32).unsigned_abs();
+            }
+            cost_sum += e as f32 / cols as f32;
+            cnt += 1;
+        }
+        if cnt < 6 {
+            continue;
+        }
+        let avg = cost_sum / cnt as f32;
+        if avg < best_cost {
+            best_cost = avg;
+            best_d = dd;
+        }
+    }
+    Some(best_d)
 }
 
 /// 手动模式主循环：不移动鼠标、不注入滚轮，只定时抓帧并把新露出的内容拼到下方
@@ -751,6 +792,36 @@ mod tests {
                 next.put_pixel(x, y, Rgba([255, 120, 0, 255]));
             }
         }
+        assert_eq!(find_scroll_delta(&prev, &next), None);
+    }
+
+    fn draw_card(img: &mut RgbaImage, y0: u32) {
+        let w = img.width();
+        for y in y0..y0 + 64 {
+            for x in 60..w.min(420) {
+                let c = if y % 8 < 3 && x % 12 < 6 { Rgba([30, 35, 50, 255]) } else { Rgba([235, 236, 240, 255]) };
+                img.put_pixel(x, y, c);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unrelated_frames_with_repeated_card() {
+        // 两帧内容完全不同，但都有一张相同的 pshop.exe 卡片：不能因为卡片恰好对齐就误当成滚动
+        let p1 = fake_page(600, 2000);
+        let p2 = fake_page(600, 2500);
+        let mut prev = crop(&p1, 100, 800);
+        let mut next = crop(&p2, 900, 800);
+        draw_card(&mut prev, 450);
+        draw_card(&mut next, 100);
+        assert_eq!(find_scroll_delta(&prev, &next), None);
+    }
+
+    #[test]
+    fn rejects_jump_without_overlap() {
+        let page = fake_page(600, 6000);
+        let prev = crop(&page, 200, 800);
+        let next = crop(&page, 200 + 1100, 800); // 一次滚过一屏多，没有重叠
         assert_eq!(find_scroll_delta(&prev, &next), None);
     }
 }
