@@ -2,9 +2,9 @@
 //! 操作：滚到底后按 Enter 完成；Esc 取消（键盘用低级钩子全局监听，不抢目标窗口焦点）
 #![allow(non_snake_case)]
 use image::RgbaImage;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -18,8 +18,19 @@ static STOP: AtomicI32 = AtomicI32::new(0);
 /// 长截图期间临时注册的全局热键 ID（主窗口 WM_HOTKEY 分发）
 pub const HK_FINISH: i32 = 91;
 pub const HK_CANCEL: i32 = 92;
+/// 长截图期间显示在选区外围的取景框窗口（鼠标穿透，不干扰滚动）
+static FRAME: AtomicIsize = AtomicIsize::new(0);
+const CLASS_SCROLL_FRAME: &str = "PShopScrollFrame";
 
-pub fn register() {}
+unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+pub fn register() {
+    unsafe {
+        crate::win::register_class(CLASS_SCROLL_FRAME, frame_proc, core::ptr::null_mut());
+    }
+}
 
 /// 主窗口收到 Enter / Esc 热键时调用
 pub fn stop(code: i32) {
@@ -32,6 +43,127 @@ pub fn cleanup_hotkeys() {
         let hwnd = crate::app::main_hwnd();
         UnregisterHotKey(hwnd, HK_FINISH);
         UnregisterHotKey(hwnd, HK_CANCEL);
+    }
+}
+
+/// 关闭选区外框（主线程调用）
+pub fn close_frame() {
+    let h = FRAME.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            DestroyWindow(h as HWND);
+        }
+    }
+}
+
+#[inline]
+fn blend_px(buf: &mut [u8], stride: usize, x: i32, y: i32, rgb: [u8; 3], a: f32) {
+    if a <= 0.0 {
+        return;
+    }
+    let i = y as usize * stride + x as usize * 4;
+    if i + 3 >= buf.len() {
+        return;
+    }
+    let a = a.min(1.0);
+    let inv = 1.0 - a;
+    // buf 为预乘 BGRA
+    let sb = (rgb[2] as f32 * a).round() as u8;
+    let sg = (rgb[1] as f32 * a).round() as u8;
+    let sr = (rgb[0] as f32 * a).round() as u8;
+    buf[i] = (sb as f32 + buf[i] as f32 * inv).min(255.0) as u8;
+    buf[i + 1] = (sg as f32 + buf[i + 1] as f32 * inv).min(255.0) as u8;
+    buf[i + 2] = (sr as f32 + buf[i + 2] as f32 * inv).min(255.0) as u8;
+    buf[i + 3] = ((a * 255.0) + buf[i + 3] as f32 * inv).min(255.0) as u8;
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_band(buf: &mut [u8], ww: i32, hh: i32, x0: i32, y0: i32, x1: i32, y1: i32, rgb: [u8; 3], a: f32) {
+    let x0 = x0.max(0);
+    let y0 = y0.max(0);
+    let x1 = x1.min(ww);
+    let y1 = y1.min(hh);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            blend_px(buf, ww as usize * 4, x, y, rgb, a);
+        }
+    }
+}
+
+/// 在选区外围创建鼠标穿透的取景框：暗色描边 + 青色亮线 + 外发光，选区内部完全不遮挡
+fn create_region_frame(rect: RECT) -> isize {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 8 || h < 8 {
+        return 0;
+    }
+    let pad = 16i32;
+    let ww = w + pad * 2;
+    let hh = h + pad * 2;
+    let wx = rect.left - pad;
+    let wy = rect.top - pad;
+    let mut buf = vec![0u8; (ww as usize) * (hh as usize) * 4];
+    let (sx0, sy0, sx1, sy1) = (pad, pad, pad + w, pad + h);
+    let accent = crate::ui::ACCENT_CYAN;
+    let dark = [6, 8, 14];
+    // 外发光（渐隐，不压暗画面）
+    for i in 0..6 {
+        let a = 0.20 * (1.0 - i as f32 / 6.0);
+        let d0 = 9 + i;
+        let d1 = d0 + 1;
+        fill_band(&mut buf, ww, hh, sx0 - d1, sy0 - d1, sx1 + d1, sy0 - d0, accent, a);
+        fill_band(&mut buf, ww, hh, sx0 - d1, sy1 + d0, sx1 + d1, sy1 + d1, accent, a);
+        fill_band(&mut buf, ww, hh, sx0 - d1, sy0 - d1, sx0 - d0, sy1 + d1, accent, a);
+        fill_band(&mut buf, ww, hh, sx1 + d0, sy0 - d1, sx1 + d1, sy1 + d1, accent, a);
+    }
+    // 暗色衬边（亮背景上也醒目）
+    fill_band(&mut buf, ww, hh, sx0 - 8, sy0 - 8, sx1 + 8, sy0 - 6, dark, 0.62);
+    fill_band(&mut buf, ww, hh, sx0 - 8, sy1 + 6, sx1 + 8, sy1 + 8, dark, 0.62);
+    fill_band(&mut buf, ww, hh, sx0 - 8, sy0 - 8, sx0 - 6, sy1 + 8, dark, 0.62);
+    fill_band(&mut buf, ww, hh, sx1 + 6, sy0 - 8, sx1 + 8, sy1 + 8, dark, 0.62);
+    // 青色主线（4px，距选区 2px）
+    fill_band(&mut buf, ww, hh, sx0 - 6, sy0 - 6, sx1 + 6, sy0 - 2, accent, 1.0);
+    fill_band(&mut buf, ww, hh, sx0 - 6, sy1 + 2, sx1 + 6, sy1 + 6, accent, 1.0);
+    fill_band(&mut buf, ww, hh, sx0 - 6, sy0 - 6, sx0 - 2, sy1 + 6, accent, 1.0);
+    fill_band(&mut buf, ww, hh, sx1 + 2, sy0 - 6, sx1 + 6, sy1 + 6, accent, 1.0);
+    // 四角白色短角标，边界更明确
+    let l = 18i32.min(w / 2).min(h / 2);
+    let t = 6i32;
+    for (cx, cy, dx, dy) in [(sx0 - 6, sy0 - 6, 1, 1), (sx1 + 6, sy0 - 6, -1, 1), (sx0 - 6, sy1 + 6, 1, -1), (sx1 + 6, sy1 + 6, -1, -1)] {
+        let hx0 = cx.min(cx + dx * l);
+        let hx1 = cx.max(cx + dx * l);
+        let hy0 = cy.min(cy + dy * t);
+        let hy1 = cy.max(cy + dy * t);
+        fill_band(&mut buf, ww, hh, hx0, hy0, hx1, hy1, [255, 255, 255], 0.95);
+        let vx0 = cx.min(cx + dx * t);
+        let vx1 = cx.max(cx + dx * t);
+        let vy0 = cy.min(cy + dy * l);
+        let vy1 = cy.max(cy + dy * l);
+        fill_band(&mut buf, ww, hh, vx0, vy0, vx1, vy1, [255, 255, 255], 0.95);
+    }
+    unsafe {
+        let cls = crate::win::wide(CLASS_SCROLL_FRAME);
+        let ttl = crate::win::wide("");
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            cls.as_ptr(),
+            ttl.as_ptr(),
+            WS_POPUP,
+            wx,
+            wy,
+            ww,
+            hh,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            crate::win::hinstance(),
+            core::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return 0;
+        }
+        let _ = crate::win::update_layered(hwnd, wx, wy, ww, hh, &buf, 255);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        hwnd as isize
     }
 }
 
@@ -55,6 +187,9 @@ pub fn start(rect: RECT) {
         crate::app::toast("PShop 长截图", "无法注册 Enter/Esc 热键（可能被其他程序占用），长截图已取消");
         return;
     }
+    // 选区外围显示鼠标穿透取景框，滚动过程中清楚看到截取范围
+    let frame_raw = create_region_frame(rect);
+    FRAME.store(frame_raw, Ordering::SeqCst);
     let toast_raw = crate::toast::show_sticky("PShop 长截图", "请自行滚动页面 · 滚到底后按 Enter 完成 · Esc 取消") as isize;
     std::thread::spawn(move || {
         let (result, cancelled) = run_manual(rect, w, h);

@@ -911,6 +911,7 @@ use crate::scroll::ScrollMsg;
 fn handle_scroll_done(msg: ScrollMsg) {
     with_app(|a| a.scrolling = false);
     scroll::cleanup_hotkeys();
+    scroll::close_frame();
     dbg_log(&format!("scroll done cancelled={} ok={}", msg.cancelled, msg.result.is_ok()));
     if msg.cancelled {
         toast("PShop 长截图", "已取消长截图");
