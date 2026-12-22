@@ -464,8 +464,11 @@ fn build_rowsig(img: &RgbaImage) -> RowSig {
 /// 通过整段重叠区域对齐求“向下滚动了多少行（delta）”。
 /// 关键点：
 /// - 不再拿固定 90 行底部带做匹配（底部常是空白，空白对空白会误匹配导致大面积重复/错位）；
-/// - 对每个候选位移比较整个重叠区域里所有“有内容”的行，要求绝大多数都对齐；
-/// - 只做纯像素对齐，不做任何自动滚动/猜测；没把握时返回 None（宁可不拼也不重复）。
+/// - 对每个候选位移比较整个重叠区域里所有“有内容”的行；
+/// - 评分以“对齐上的有内容行数”为主（而不是比例优先）：页面里的固定标题栏/输入框/滚动条
+///   会让真实位移的比例略低于 1，如果按比例优先，某个只重叠几十行的错误大位移反而能拿到
+///   100% 比例并胜出，进而把整屏旧内容重复拼进去；
+/// - 只做纯像素对齐，不做任何自动滚动/猜测；delta=0 胜出或没把握时返回 None（宁可不拼也不重复）。
 fn find_scroll_delta(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
     let (w, h) = (prev.width() as usize, prev.height() as usize);
     if new.width() as usize != w || new.height() as usize != h {
@@ -477,10 +480,26 @@ fn find_scroll_delta(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
     let sp = build_rowsig(prev);
     let sn = build_rowsig(new);
     let cols = sp.cols;
+    // 找出“固定在屏幕同一位置没动”的有内容行（固定顶栏/底栏/悬浮按钮等）：
+    // 它们在任意非零候选位移下都会造成失配，需要从对齐评分里剔除，否则真实位移会被误判。
+    let mut fixed = vec![false; h];
+    for y in 0..h {
+        if !sp.detail[y] && !sn.detail[y] {
+            continue;
+        }
+        let mut e = 0u32;
+        let b = y * cols;
+        for c in 0..cols {
+            e += (sp.lum[b + c] as i32 - sn.lum[b + c] as i32).unsigned_abs();
+        }
+        if e as f32 / cols as f32 <= 4.0 {
+            fixed[y] = true;
+        }
+    }
     let min_overlap = 24usize.min(h / 2);
     let max_delta = h.saturating_sub(min_overlap);
-    let mut best: Option<(u32, u32, u32, f32)> = None; // (ratio_milli, matched, delta, mean_err)
-    let mut delta0_ratio = 0.0f32;
+    // (matched, mean_err, delta, ratio)
+    let mut best: Option<(usize, f32, u32, f32)> = None;
     for delta in 0..=max_delta {
         let overlap = h - delta;
         let mut total = 0usize;
@@ -488,7 +507,10 @@ fn find_scroll_delta(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
         let mut err_sum = 0.0f32;
         for y in 0..overlap {
             let py = y + delta;
-            // 只统计至少一侧有明显内容起伏的行，纯空白行不参与，避免“空白对空白”误判
+            // 固定栏行不参与匹配；纯空白行也不参与，避免“空白对空白”误判
+            if fixed[y] || fixed[py] {
+                continue;
+            }
             if !sn.detail[y] && !sp.detail[py] {
                 continue;
             }
@@ -505,42 +527,29 @@ fn find_scroll_delta(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
                 err_sum += avg;
             }
         }
-        if total < 6 {
+        if total < 6 || matched < 4 {
             continue;
         }
         let ratio = matched as f32 / total as f32;
-        if delta == 0 {
-            if ratio >= 0.90 {
-                delta0_ratio = ratio;
-            }
+        if delta == 0 && ratio < 0.10 {
             continue;
         }
-        // 至少 88% 的有内容行对齐、且至少 4 行有内容行，才认这次位移
-        if ratio < 0.88 || matched < 4 {
-            continue;
-        }
-        let mean = if matched > 0 { err_sum / matched as f32 } else { 999.0 };
-        let ratio_milli = (ratio * 1000.0) as u32;
+        let mean = err_sum / matched as f32;
         let better = match best {
             None => true,
-            Some((br, bm, _, bmean)) => {
-                ratio_milli > br || (ratio_milli == br && (matched as u32 > bm || (matched as u32 == bm && mean < bmean)))
+            Some((bm, bmean, _, _)) => {
+                matched > bm || (matched == bm && mean < bmean)
             }
         };
         if better {
-            best = Some((ratio_milli, matched as u32, delta as u32, mean));
+            best = Some((matched, mean, delta as u32, ratio));
         }
     }
-    // 若 delta=0 已经高度吻合（只是光标闪烁/悬停/滚动条动画等局部变化），不当作滚动
-    if delta0_ratio >= 0.90 {
-        if let Some((rm, _, _, _)) = best {
-            if rm as f32 / 1000.0 <= delta0_ratio + 0.005 {
-                return None;
-            }
-        }
-        return None;
+    match best {
+        Some((_, _, 0, _)) => None, // delta=0 胜出：页面没有真正滚动（只是光标/悬停/滚动条变化）
+        Some((_, _, d, _)) => Some(d),
+        None => None,
     }
-    best.map(|(_, _, d, _)| d)
 }
 
 /// 手动模式主循环：不移动鼠标、不注入滚轮，只定时抓帧并把新露出的内容拼到下方
@@ -584,6 +593,7 @@ fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
                 }
                 if let Some(delta) = find_scroll_delta(&last, &frame) {
                     let fh = frame.height();
+                    crate::app::dbg_log(&format!("scroll delta={} frame_h={}", delta, fh));
                     // 向下滚动 delta 行：new 顶部 (fh - delta) 行与 prev 底部重合，只追加 new 最底部 delta 行
                     let start_row = fh.saturating_sub(delta);
                     if start_row >= fh || delta == 0 {
@@ -695,5 +705,52 @@ mod tests {
         let f2 = crop(&page, 510, h);
         assert_eq!(find_scroll_delta(&f0, &f1), Some(120));
         assert_eq!(find_scroll_delta(&f1, &f2), Some(90));
+    }
+
+    /// 模拟带固定顶栏/底栏的页面：长截图选区里包含不随滚动移动的固定区域
+    fn crop_fixed(img: &RgbaImage, y0: u32, h: u32, fixed_top: u32, fixed_bottom: u32) -> RgbaImage {
+        let mut out = crop(img, y0, h);
+        // 固定顶栏：顶部 60 行画一条横跨全宽的色带+文字块（每帧相同）
+        for y in 0..fixed_top.min(h) {
+            for x in 0..out.width() {
+                let c = if y % 9 < 3 && x % 11 < 6 { Rgba([30, 40, 60, 255]) } else { Rgba([235, 238, 245, 255]) };
+                out.put_pixel(x, y, c);
+            }
+        }
+        // 固定底栏：底部 80 行输入框样式（每帧相同）
+        for yy in 0..fixed_bottom.min(h) {
+            let y = h - 1 - yy;
+            for x in 0..out.width() {
+                let c = if yy % 10 < 4 && x % 13 < 7 { Rgba([50, 70, 90, 255]) } else { Rgba([245, 245, 248, 255]) };
+                out.put_pixel(x, y, c);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn detects_scroll_with_fixed_header_footer() {
+        let page = fake_page(600, 4000);
+        let h = 800u32;
+        let prev = crop_fixed(&page, 300, h, 60, 80);
+        for delta in [15u32, 120, 333, 600] {
+            let next = crop_fixed(&page, 300 + delta, h, 60, 80);
+            assert_eq!(find_scroll_delta(&prev, &next), Some(delta), "delta={}", delta);
+        }
+    }
+
+    #[test]
+    fn fixed_header_footer_change_alone_is_ignored() {
+        let page = fake_page(600, 2000);
+        let h = 800u32;
+        let prev = crop_fixed(&page, 200, h, 60, 80);
+        // 页面没滚动，只让固定栏里的一个小图标闪烁变化
+        let mut next = prev.clone();
+        for y in 20..26 {
+            for x in 200..206 {
+                next.put_pixel(x, y, Rgba([255, 120, 0, 255]));
+            }
+        }
+        assert_eq!(find_scroll_delta(&prev, &next), None);
     }
 }
