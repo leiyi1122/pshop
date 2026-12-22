@@ -431,95 +431,116 @@ fn frames_same(a: &RgbaImage, b: &RgbaImage) -> bool {
     true
 }
 
-fn row_diff(a: &[u8], b: &[u8], w: usize, x_step: usize) -> u64 {
-    // 行内 RGB 平均绝对差（采样 x_step）
-    let mut sum: u64 = 0;
-    let mut cnt: u64 = 0;
-    let mut x = 0;
-    while x < w {
-        let p = x * 4;
-        let d = (a[p] as i32 - b[p] as i32).abs()
-            + (a[p + 1] as i32 - b[p + 1] as i32).abs()
-            + (a[p + 2] as i32 - b[p + 2] as i32).abs();
-        sum += d as u64;
-        cnt += 1;
-        x += x_step;
-    }
-    sum / cnt.max(1)
+/// 行采样签名：每行在等距列上取亮度 + 是否属于“有内容”的行（有文字/图像起伏）
+struct RowSig {
+    cols: usize,
+    lum: Vec<u8>,
+    detail: Vec<bool>,
 }
 
-/// 在 new 帧中查找与 prev 底部 band 匹配的起始行 k（使 prev 底 band 与 new[k..k+band] 对齐）
-fn find_overlap(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
-    let w = prev.width() as usize;
-    let ph = prev.height() as usize;
-    let nh = new.height() as usize;
-    if w != new.width() as usize {
+fn build_rowsig(img: &RgbaImage) -> RowSig {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let cols = 32usize.min(w).max(8);
+    let raw = img.as_raw();
+    let mut lum = vec![0u8; h * cols];
+    let mut detail = vec![false; h];
+    for y in 0..h {
+        let base = y * w * 4;
+        let mut mn = 255u8;
+        let mut mx = 0u8;
+        for c in 0..cols {
+            let x = (c * (w - 1)) / (cols - 1);
+            let p = base + x * 4;
+            let l = ((raw[p] as u32 * 77 + raw[p + 1] as u32 * 150 + raw[p + 2] as u32 * 29) >> 8) as u8;
+            lum[y * cols + c] = l;
+            mn = mn.min(l);
+            mx = mx.max(l);
+        }
+        detail[y] = mx.saturating_sub(mn) > 14;
+    }
+    RowSig { cols, lum, detail }
+}
+
+/// 通过整段重叠区域对齐求“向下滚动了多少行（delta）”。
+/// 关键点：
+/// - 不再拿固定 90 行底部带做匹配（底部常是空白，空白对空白会误匹配导致大面积重复/错位）；
+/// - 对每个候选位移比较整个重叠区域里所有“有内容”的行，要求绝大多数都对齐；
+/// - 只做纯像素对齐，不做任何自动滚动/猜测；没把握时返回 None（宁可不拼也不重复）。
+fn find_scroll_delta(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
+    let (w, h) = (prev.width() as usize, prev.height() as usize);
+    if new.width() as usize != w || new.height() as usize != h {
         return None;
     }
-    let band = 90usize.min(ph / 2).min(nh / 3);
-    if band < 8 {
+    if w < 16 || h < 32 {
         return None;
     }
-    let x_step = if w > 1200 { 8 } else { 4 };
-    let y_step = 3usize;
-    let prev_raw = prev.as_raw();
-    let new_raw = new.as_raw();
-    let band_top = ph - band;
-    let max_k = nh.saturating_sub(band);
-    if max_k == 0 {
+    let sp = build_rowsig(prev);
+    let sn = build_rowsig(new);
+    let cols = sp.cols;
+    let min_overlap = 24usize.min(h / 2);
+    let max_delta = h.saturating_sub(min_overlap);
+    let mut best: Option<(u32, u32, u32, f32)> = None; // (ratio_milli, matched, delta, mean_err)
+    let mut delta0_ratio = 0.0f32;
+    for delta in 0..=max_delta {
+        let overlap = h - delta;
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        let mut err_sum = 0.0f32;
+        for y in 0..overlap {
+            let py = y + delta;
+            // 只统计至少一侧有明显内容起伏的行，纯空白行不参与，避免“空白对空白”误判
+            if !sn.detail[y] && !sp.detail[py] {
+                continue;
+            }
+            total += 1;
+            let mut e = 0u32;
+            let nb = y * cols;
+            let pb = py * cols;
+            for c in 0..cols {
+                e += (sp.lum[pb + c] as i32 - sn.lum[nb + c] as i32).unsigned_abs();
+            }
+            let avg = e as f32 / cols as f32;
+            if avg <= 9.0 {
+                matched += 1;
+                err_sum += avg;
+            }
+        }
+        if total < 6 {
+            continue;
+        }
+        let ratio = matched as f32 / total as f32;
+        if delta == 0 {
+            if ratio >= 0.90 {
+                delta0_ratio = ratio;
+            }
+            continue;
+        }
+        // 至少 88% 的有内容行对齐、且至少 4 行有内容行，才认这次位移
+        if ratio < 0.88 || matched < 4 {
+            continue;
+        }
+        let mean = if matched > 0 { err_sum / matched as f32 } else { 999.0 };
+        let ratio_milli = (ratio * 1000.0) as u32;
+        let better = match best {
+            None => true,
+            Some((br, bm, _, bmean)) => {
+                ratio_milli > br || (ratio_milli == br && (matched as u32 > bm || (matched as u32 == bm && mean < bmean)))
+            }
+        };
+        if better {
+            best = Some((ratio_milli, matched as u32, delta as u32, mean));
+        }
+    }
+    // 若 delta=0 已经高度吻合（只是光标闪烁/悬停/滚动条动画等局部变化），不当作滚动
+    if delta0_ratio >= 0.90 {
+        if let Some((rm, _, _, _)) = best {
+            if rm as f32 / 1000.0 <= delta0_ratio + 0.005 {
+                return None;
+            }
+        }
         return None;
     }
-    let mut best_k = 0usize;
-    let mut best_score = u64::MAX;
-    let mut k = 0usize;
-    let step = if max_k > 400 { 4 } else { 1 };
-    while k <= max_k {
-        let mut score: u64 = 0;
-        let mut cnt: u64 = 0;
-        let mut y = 0usize;
-        while y < band {
-            let a = &prev_raw[((band_top + y) * w) * 4..((band_top + y) * w + w) * 4];
-            let b = &new_raw[((k + y) * w) * 4..((k + y) * w + w) * 4];
-            score += row_diff(a, b, w, x_step);
-            cnt += 1;
-            y += y_step;
-        }
-        let avg = score / cnt.max(1);
-        if avg < best_score {
-            best_score = avg;
-            best_k = k;
-        }
-        if avg <= 2 {
-            break;
-        }
-        k += step;
-    }
-    let lo = best_k.saturating_sub(step);
-    let hi = (best_k + step).min(max_k);
-    let mut fine_k = best_k;
-    let mut fine = u64::MAX;
-    for kk in lo..=hi {
-        let mut score: u64 = 0;
-        let mut cnt: u64 = 0;
-        let mut y = 0usize;
-        while y < band {
-            let a = &prev_raw[((band_top + y) * w) * 4..((band_top + y) * w + w) * 4];
-            let b = &new_raw[((kk + y) * w) * 4..((kk + y) * w + w) * 4];
-            score += row_diff(a, b, w, 2);
-            cnt += 1;
-            y += 1;
-        }
-        let avg = score / cnt.max(1);
-        if avg < fine {
-            fine = avg;
-            fine_k = kk;
-        }
-    }
-    if fine <= 10 {
-        Some(fine_k as u32)
-    } else {
-        None
-    }
+    best.map(|(_, _, d, _)| d)
 }
 
 /// 手动模式主循环：不移动鼠标、不注入滚轮，只定时抓帧并把新露出的内容拼到下方
@@ -561,11 +582,11 @@ fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
                 if frames_same(&last, &frame) {
                     continue;
                 }
-                if let Some(k) = find_overlap(&last, &frame) {
+                if let Some(delta) = find_scroll_delta(&last, &frame) {
                     let fh = frame.height();
-                    let band = 90u32.min(last.height() / 2).min(fh / 3);
-                    let start_row = (k + band).min(fh);
-                    if start_row >= fh {
+                    // 向下滚动 delta 行：new 顶部 (fh - delta) 行与 prev 底部重合，只追加 new 最底部 delta 行
+                    let start_row = fh.saturating_sub(delta);
+                    if start_row >= fh || delta == 0 {
                         continue;
                     }
                     let add_h = fh - start_row;
@@ -594,4 +615,85 @@ fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
         }
         let _ = partial_note;
         (Ok(stitched), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    /// 造一页"文字+空白"的假页面：灰度条带模拟文字行，空白段模拟段落间距
+    fn fake_page(w: u32, total_h: u32) -> RgbaImage {
+        let mut img = RgbaImage::from_pixel(w, total_h, Rgba([250, 250, 252, 255]));
+        let mut y = 20u32;
+        let mut seed = 12345u32;
+        while y + 20 < total_h {
+            let lines = 4 + (seed % 7);
+            for _ in 0..lines {
+                if y + 4 >= total_h {
+                    break;
+                }
+                let mut x = 16u32 + (seed % 23);
+                while x + 8 < w - 16 {
+                    let len = 12 + (seed % 37);
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    for dx in 0..len.min(w - 16 - x) {
+                        for dy in 0..3 {
+                            img.put_pixel(x + dx, y + dy, Rgba([40 + (seed % 60) as u8, 45, 60, 255]));
+                        }
+                    }
+                    x += len + 6 + (seed % 9);
+                }
+                y += 7;
+            }
+            y += 25 + (seed % 60);
+        }
+        img
+    }
+
+    fn crop(img: &RgbaImage, y0: u32, h: u32) -> RgbaImage {
+        let mut out = RgbaImage::new(img.width(), h);
+        for y in 0..h {
+            for x in 0..img.width() {
+                out.put_pixel(x, y, *img.get_pixel(x, (y0 + y).min(img.height() - 1)));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn detects_scroll_deltas_including_blank_bottom() {
+        let page = fake_page(600, 4000);
+        let h = 800u32;
+        let prev = crop(&page, 300, h);
+        for delta in [12u32, 60, 137, 400, 650] {
+            let next = crop(&page, 300 + delta, h);
+            let got = find_scroll_delta(&prev, &next);
+            assert_eq!(got, Some(delta), "delta={}", delta);
+        }
+    }
+
+    #[test]
+    fn ignores_non_scroll_small_change() {
+        let page = fake_page(600, 2000);
+        let prev = crop(&page, 200, 800);
+        let mut next = prev.clone();
+        for y in 300..304 {
+            for x in 100..104 {
+                next.put_pixel(x, y, Rgba([255, 0, 0, 255]));
+            }
+        }
+        assert_eq!(find_scroll_delta(&prev, &next), None);
+    }
+
+    #[test]
+    fn two_scroll_steps_do_not_duplicate() {
+        let page = fake_page(600, 4000);
+        let h = 800u32;
+        let f0 = crop(&page, 300, h);
+        let f1 = crop(&page, 420, h);
+        let f2 = crop(&page, 510, h);
+        assert_eq!(find_scroll_delta(&f0, &f1), Some(120));
+        assert_eq!(find_scroll_delta(&f1, &f2), Some(90));
+    }
 }
