@@ -20,15 +20,92 @@ pub const HK_FINISH: i32 = 91;
 pub const HK_CANCEL: i32 = 92;
 /// 长截图期间显示在选区外围的取景框窗口（鼠标穿透，不干扰滚动）
 static FRAME: AtomicIsize = AtomicIsize::new(0);
+/// 长截图期间顶部可点击控制栏（自行滚动提示 + 完成/取消按钮）
+static BAR: AtomicIsize = AtomicIsize::new(0);
 const CLASS_SCROLL_FRAME: &str = "PShopScrollFrame";
+const CLASS_SCROLL_BAR: &str = "PShopScrollBar";
+
+struct ScrollBarState {
+    sc: f32,
+    wx: i32,
+    wy: i32,
+    w: i32,
+    h: i32,
+    bgra: Vec<u8>,
+    hover: i32, // 1 = 完成，2 = 取消
+    r_finish: RECT,
+    r_cancel: RECT,
+}
 
 unsafe extern "system" fn frame_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
+unsafe extern "system" fn bar_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut ScrollBarState;
+        match msg {
+            WM_MOUSEMOVE if !ptr.is_null() => {
+                let lx = (lp & 0xffff) as i16 as i32;
+                let ly = ((lp >> 16) & 0xffff) as i16 as i32;
+                let st = &mut *ptr;
+                let inside = |r: RECT| lx >= r.left && lx < r.right && ly >= r.top && ly < r.bottom;
+                let hov = if inside(st.r_finish) {
+                    1
+                } else if inside(st.r_cancel) {
+                    2
+                } else {
+                    0
+                };
+                if hov != st.hover {
+                    st.hover = hov;
+                    let (bgra, w, h, rf, rc) = render_scroll_bar(st.sc, st.hover);
+                    st.bgra = bgra;
+                    st.w = w;
+                    st.h = h;
+                    st.r_finish = rf;
+                    st.r_cancel = rc;
+                    let _ = crate::win::update_layered(hwnd, st.wx, st.wy, st.w, st.h, &st.bgra, 255);
+                }
+                0
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK if !ptr.is_null() => {
+                let lx = (lp & 0xffff) as i16 as i32;
+                let ly = ((lp >> 16) & 0xffff) as i16 as i32;
+                let st = &*ptr;
+                let inside = |r: RECT| lx >= r.left && lx < r.right && ly >= r.top && ly < r.bottom;
+                if inside(st.r_finish) {
+                    stop(1);
+                } else if inside(st.r_cancel) {
+                    stop(-1);
+                }
+                0
+            }
+            WM_MOUSEACTIVATE => 3, // MA_NOACTIVATE：点击按钮不抢目标窗口焦点，滚轮继续作用在原窗口
+            WM_SETCURSOR => {
+                if !ptr.is_null() && (*ptr).hover != 0 {
+                    let hc = LoadCursorW(core::ptr::null_mut(), IDC_HAND);
+                    SetCursor(hc);
+                    return 1;
+                }
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_NCDESTROY => {
+                if !ptr.is_null() {
+                    drop(Box::from_raw(ptr));
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
+        }
+    }
+}
+
 pub fn register() {
     unsafe {
         crate::win::register_class(CLASS_SCROLL_FRAME, frame_proc, core::ptr::null_mut());
+        crate::win::register_class(CLASS_SCROLL_BAR, bar_proc, core::ptr::null_mut());
     }
 }
 
@@ -46,13 +123,145 @@ pub fn cleanup_hotkeys() {
     }
 }
 
-/// 关闭选区外框（主线程调用）
+/// 关闭选区外框与顶部控制栏（主线程调用）
 pub fn close_frame() {
     let h = FRAME.swap(0, Ordering::SeqCst);
     if h != 0 {
         unsafe {
             DestroyWindow(h as HWND);
         }
+    }
+    let b = BAR.swap(0, Ordering::SeqCst);
+    if b != 0 {
+        unsafe {
+            DestroyWindow(b as HWND);
+        }
+    }
+}
+
+/// 渲染顶部控制栏：深色半透明胶囊 + 蓝点提示文字 + 绿色✓完成(Enter) / 红色✕取消(Esc)
+/// 返回 (预乘 BGRA, 宽, 高, 完成按钮命中矩形, 取消按钮命中矩形)
+fn render_scroll_bar(sc: f32, hover: i32) -> (Vec<u8>, i32, i32, RECT, RECT) {
+    use crate::imgutil::{self, Pt};
+    let fam = "微软雅黑";
+    let fs = 13.5 * sc;
+    let fs_hint = 10.5 * sc;
+    let pad_x = 18.0 * sc;
+    let pad_y = 10.0 * sc;
+    let icon_d = 26.0 * sc;
+    let dot_d = 8.0 * sc;
+    let dot_gap = 9.0 * sc;
+    let igap = 6.0 * sc;
+    let hgap = 5.0 * sc;
+    let btn_gap = 8.0 * sc;
+    let sep_gap = 16.0 * sc;
+    let label = "长截图中 · 自行滚动页面";
+    let f_txt = "完成";
+    let f_hint = "Enter";
+    let c_txt = "取消";
+    let c_hint = "Esc";
+    let lw = crate::text::measure_advance(fam, fs, label);
+    let fw = icon_d + igap + crate::text::measure_advance(fam, fs, f_txt) + hgap + crate::text::measure_advance(fam, fs_hint, f_hint);
+    let cw_btn = icon_d + igap + crate::text::measure_advance(fam, fs, c_txt) + hgap + crate::text::measure_advance(fam, fs_hint, c_hint);
+    let ch = icon_d + pad_y * 2.0;
+    let cw = pad_x * 2.0 + dot_d + dot_gap + lw + sep_gap + fw + btn_gap + cw_btn;
+    let rad = ch / 2.0;
+    let sh = (12.0 * sc).round();
+    let total_w = (cw + sh * 2.0).ceil() as i32;
+    let total_h = (ch + sh * 2.0).ceil() as i32;
+    let (fx, fy) = (sh, sh);
+    let mut img = RgbaImage::from_pixel(total_w as u32, total_h as u32, image::Rgba([16, 20, 30, 255]));
+    // 深色半透明玻璃底
+    imgutil::fill_round_rect_v(&mut img, fx, fy, cw, ch, rad, [46, 54, 74], 1.0, [18, 22, 33], 1.0);
+    imgutil::fill_round_rect_v(&mut img, fx + 0.5, fy + 0.5, cw - 1.0, (ch * 0.5).max(rad + 1.0).min(ch), rad - 0.5, [255, 255, 255], 0.10, [255, 255, 255], 0.0);
+    imgutil::stroke_round_rect_v(&mut img, fx + 0.5, fy + 0.5, cw - 1.0, ch - 1.0, rad - 0.5, [255, 255, 255], 1.0, 0.24, 0.10);
+    let cy = fy + ch / 2.0;
+    // 左侧蓝点 + 文字
+    let dcx = fx + pad_x + dot_d / 2.0;
+    imgutil::dot(&mut img, Pt::new(dcx, cy), dot_d / 2.0 + 2.2 * sc, crate::ui::ACCENT_LIGHT, 0.22);
+    imgutil::dot(&mut img, Pt::new(dcx, cy), dot_d / 2.0, [92, 168, 255], 1.0);
+    let label_x = (fx + pad_x + dot_d + dot_gap).round();
+    crate::ui::draw_text_l(&mut img, label_x as i32, cy, label, fam, fs, [247, 249, 252], 1.0);
+    let green = [46, 204, 113];
+    let red = [239, 82, 82];
+    let white = [247, 249, 252];
+    let muted = [176, 186, 204];
+    // 完成按钮
+    let btn_y = cy - icon_d / 2.0;
+    let mut bx = label_x + lw + sep_gap;
+    let f_icon_cx = bx + icon_d / 2.0;
+    if hover == 1 {
+        imgutil::fill_round_rect(&mut img, bx - 6.0 * sc, btn_y - 3.0 * sc, fw + 12.0 * sc, icon_d + 6.0 * sc, (icon_d + 6.0 * sc) / 2.0, green, 0.20);
+    }
+    imgutil::stroke_round_circle(&mut img, f_icon_cx, cy, icon_d / 2.0 - 1.2 * sc, green, (2.1 * sc).max(1.4), 0.98);
+    let k = icon_d * 0.11;
+    imgutil::polyline(
+        &mut img,
+        &[Pt::new(f_icon_cx - k * 2.2, cy + k * 0.15), Pt::new(f_icon_cx - k * 0.55, cy + k * 1.75), Pt::new(f_icon_cx + k * 2.3, cy - k * 1.8)],
+        green,
+        (2.5 * sc).max(1.8),
+        1.0,
+    );
+    let ftx = (bx + icon_d + igap).round() as i32;
+    crate::ui::draw_text_l(&mut img, ftx, cy, f_txt, fam, fs, white, 1.0);
+    let ftx_end = ftx as f32 + crate::text::measure_advance(fam, fs, f_txt) + hgap;
+    crate::ui::draw_text_l(&mut img, ftx_end.round() as i32, cy + 1.0 * sc, f_hint, fam, fs_hint, muted, 1.0);
+    let r_finish = RECT { left: (bx - 6.0 * sc) as i32, top: (btn_y - 3.0 * sc) as i32, right: (bx + fw + 6.0 * sc) as i32, bottom: (btn_y + icon_d + 3.0 * sc) as i32 };
+    // 取消按钮
+    bx += fw + btn_gap;
+    let c_icon_cx = bx + icon_d / 2.0;
+    if hover == 2 {
+        imgutil::fill_round_rect(&mut img, bx - 6.0 * sc, btn_y - 3.0 * sc, cw_btn + 12.0 * sc, icon_d + 6.0 * sc, (icon_d + 6.0 * sc) / 2.0, red, 0.20);
+    }
+    imgutil::stroke_round_circle(&mut img, c_icon_cx, cy, icon_d / 2.0 - 1.2 * sc, red, (2.1 * sc).max(1.4), 0.98);
+    let xk = icon_d * 0.21;
+    let xw = (2.5 * sc).max(1.8);
+    imgutil::line(&mut img, Pt::new(c_icon_cx - xk, cy - xk), Pt::new(c_icon_cx + xk, cy + xk), red, xw, 1.0);
+    imgutil::line(&mut img, Pt::new(c_icon_cx + xk, cy - xk), Pt::new(c_icon_cx - xk, cy + xk), red, xw, 1.0);
+    let ctx = (bx + icon_d + igap).round() as i32;
+    crate::ui::draw_text_l(&mut img, ctx, cy, c_txt, fam, fs, white, 1.0);
+    let ctx_end = ctx as f32 + crate::text::measure_advance(fam, fs, c_txt) + hgap;
+    crate::ui::draw_text_l(&mut img, ctx_end.round() as i32, cy + 1.0 * sc, c_hint, fam, fs_hint, muted, 1.0);
+    let r_cancel = RECT { left: (bx - 6.0 * sc) as i32, top: (btn_y - 3.0 * sc) as i32, right: (bx + cw_btn + 6.0 * sc) as i32, bottom: (btn_y + icon_d + 3.0 * sc) as i32 };
+    let bgra = crate::ui::card_to_bgra(&img, fx, fy, cw, ch, rad, sh);
+    (bgra, total_w, total_h, r_finish, r_cancel)
+}
+
+/// 创建顶部常驻控制栏（可点击完成/取消，不抢焦点）
+fn create_scroll_bar(rect: RECT) -> isize {
+    unsafe {
+        let sc = crate::app::try_with_app(|a| a.settings.scale()).unwrap_or(1.3).clamp(0.85, 1.75);
+        let mon = crate::win::monitor_at_point((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+        let work_w = (mon.work.right - mon.work.left) as f32;
+        let sh = (12.0 * sc).round() as i32;
+        let (bgra, total_w, total_h, r_finish, r_cancel) = render_scroll_bar(sc, 0);
+        let wx = mon.work.left + (work_w as i32 - total_w) / 2;
+        let wy = mon.work.top + ((34.0 * sc).round() as i32) - sh;
+        let cls = crate::win::wide(CLASS_SCROLL_BAR);
+        let ttl = crate::win::wide("PShop 长截图控制栏");
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            cls.as_ptr(),
+            ttl.as_ptr(),
+            WS_POPUP,
+            wx,
+            wy,
+            total_w,
+            total_h,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            crate::win::hinstance(),
+            core::ptr::null_mut(),
+        );
+        if hwnd.is_null() {
+            return 0;
+        }
+        let st = Box::new(ScrollBarState { sc, wx, wy, w: total_w, h: total_h, bgra, hover: 0, r_finish, r_cancel });
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
+        let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ScrollBarState;
+        let _ = crate::win::update_layered(hwnd, wx, wy, total_w, total_h, &(*p).bgra, 255);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        hwnd as isize
     }
 }
 
@@ -190,10 +399,11 @@ pub fn start(rect: RECT) {
     // 选区外围显示鼠标穿透取景框，滚动过程中清楚看到截取范围
     let frame_raw = create_region_frame(rect);
     FRAME.store(frame_raw, Ordering::SeqCst);
-    let toast_raw = crate::toast::show_sticky("PShop 长截图", "请自行滚动页面 · 滚到底后按 Enter 完成 · Esc 取消") as isize;
+    // 顶部显示可点击控制栏：长截图中 · 自行滚动页面 + 完成(Enter) / 取消(Esc) 按钮
+    let bar_raw = create_scroll_bar(rect);
+    BAR.store(bar_raw, Ordering::SeqCst);
     std::thread::spawn(move || {
         let (result, cancelled) = run_manual(rect, w, h);
-        crate::toast::close_sticky(toast_raw);
         let m = Box::new(ScrollMsg { result, cancelled });
         unsafe {
             PostMessageW(hwnd_main as _, crate::app::WM_SCROLL_DONE, 0, Box::into_raw(m) as isize);
