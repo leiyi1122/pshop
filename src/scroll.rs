@@ -4,7 +4,7 @@
 use image::RgbaImage;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{RECT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -15,33 +15,23 @@ pub struct ScrollMsg {
 
 /// 0 = 进行中，1 = 用户按 Enter 完成，-1 = 用户按 Esc 取消
 static STOP: AtomicI32 = AtomicI32::new(0);
+/// 长截图期间临时注册的全局热键 ID（主窗口 WM_HOTKEY 分发）
+pub const HK_FINISH: i32 = 91;
+pub const HK_CANCEL: i32 = 92;
 
 pub fn register() {}
 
-unsafe extern "system" fn kb_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if code >= 0 && (wp == WM_KEYDOWN as WPARAM || wp == WM_SYSKEYDOWN as WPARAM) {
-            let kb = &*(lp as *const KBDLLHOOKSTRUCT);
-            if kb.vkCode == VK_RETURN as u32 {
-                STOP.store(1, Ordering::SeqCst);
-                return 1; // 吞掉 Enter，避免同时触发目标窗口的提交/换行
-            }
-            if kb.vkCode == VK_ESCAPE as u32 {
-                STOP.store(-1, Ordering::SeqCst);
-                return 1;
-            }
-        }
-        CallNextHookEx(core::ptr::null_mut(), code, wp, lp)
-    }
+/// 主窗口收到 Enter / Esc 热键时调用
+pub fn stop(code: i32) {
+    STOP.store(code, Ordering::SeqCst);
 }
 
-unsafe fn pump_messages() {
+/// 注销长截图临时热键（主线程调用）
+pub fn cleanup_hotkeys() {
     unsafe {
-        let mut msg: MSG = std::mem::zeroed();
-        while PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let hwnd = crate::app::main_hwnd();
+        UnregisterHotKey(hwnd, HK_FINISH);
+        UnregisterHotKey(hwnd, HK_CANCEL);
     }
 }
 
@@ -54,6 +44,17 @@ pub fn start(rect: RECT) {
     }
     crate::app::with_app(|a| a.scrolling = true);
     let hwnd_main = crate::app::main_hwnd() as isize;
+    // 用临时全局热键监听 Enter（完成）/ Esc（取消）：不需要键盘钩子、不抢焦点、不在目标窗口输入
+    STOP.store(0, Ordering::SeqCst);
+    let ok_enter = unsafe { RegisterHotKey(hwnd_main as _, HK_FINISH, 0, VK_RETURN as u32) } != 0;
+    let ok_esc = unsafe { RegisterHotKey(hwnd_main as _, HK_CANCEL, 0, VK_ESCAPE as u32) } != 0;
+    crate::app::dbg_log(&format!("scroll hotkeys enter={} esc={}", ok_enter, ok_esc));
+    if !ok_enter || !ok_esc {
+        cleanup_hotkeys();
+        crate::app::with_app(|a| a.scrolling = false);
+        crate::app::toast("PShop 长截图", "无法注册 Enter/Esc 热键（可能被其他程序占用），长截图已取消");
+        return;
+    }
     let toast_raw = crate::toast::show_sticky("PShop 长截图", "请自行滚动页面 · 滚到底后按 Enter 完成 · Esc 取消") as isize;
     std::thread::spawn(move || {
         let (result, cancelled) = run_manual(rect, w, h);
@@ -178,31 +179,20 @@ fn find_overlap(prev: &RgbaImage, new: &RgbaImage) -> Option<u32> {
 
 /// 手动模式主循环：不移动鼠标、不注入滚轮，只定时抓帧并把新露出的内容拼到下方
 fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
-    STOP.store(0, Ordering::SeqCst);
-    unsafe {
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), core::ptr::null_mut(), 0);
-        if hook.is_null() {
-            return (Err("无法监听键盘按键，长截图已取消".into()), false);
-        }
-        pump_messages();
-        let first = match crate::win::capture_rect(rect.left, rect.top, w, h) {
-            Some(f) => f,
-            None => {
-                UnhookWindowsHookEx(hook);
-                return (Err("首帧采集失败".into()), false);
-            }
-        };
-        let mut stitched = first.clone();
-        let mut last = first;
-        let max_total_h: u32 = 20000;
-        let mut progress = 0usize;
-        let mut partial_note = false;
-        let started = Instant::now();
-        let mut last_poll = Instant::now() - Duration::from_millis(200);
-        let mut cancel = false;
-        loop {
-            pump_messages();
-            let st = STOP.load(Ordering::SeqCst);
+    let first = match crate::win::capture_rect(rect.left, rect.top, w, h) {
+        Some(f) => f,
+        None => return (Err("首帧采集失败".into()), false),
+    };
+    let mut stitched = first.clone();
+    let mut last = first;
+    let max_total_h: u32 = 20000;
+    let mut progress = 0usize;
+    let mut partial_note = false;
+    let started = Instant::now();
+    let mut last_poll = Instant::now() - Duration::from_millis(200);
+    let mut cancel = false;
+    loop {
+        let st = STOP.load(Ordering::SeqCst);
             if st == -1 {
                 cancel = true;
                 break;
@@ -251,7 +241,6 @@ fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
             }
             std::thread::sleep(Duration::from_millis(12));
         }
-        UnhookWindowsHookEx(hook);
         if cancel {
             return (Err(String::new()), true);
         }
@@ -260,5 +249,4 @@ fn run_manual(rect: RECT, w: i32, h: i32) -> (Result<RgbaImage, String>, bool) {
         }
         let _ = partial_note;
         (Ok(stitched), false)
-    }
 }

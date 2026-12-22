@@ -910,6 +910,8 @@ use crate::scroll::ScrollMsg;
 
 fn handle_scroll_done(msg: ScrollMsg) {
     with_app(|a| a.scrolling = false);
+    scroll::cleanup_hotkeys();
+    dbg_log(&format!("scroll done cancelled={} ok={}", msg.cancelled, msg.result.is_ok()));
     if msg.cancelled {
         toast("PShop 长截图", "已取消长截图");
         return;
@@ -1100,6 +1102,14 @@ unsafe extern "system" fn main_proc_inner(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                     4 => CMD_RULER,
                     5 => CMD_SCROLL,
                     6 => CMD_PIN_CLIP,
+                    91 => {
+                        scroll::stop(1);
+                        0
+                    }
+                    92 => {
+                        scroll::stop(-1);
+                        0
+                    }
                     _ => 0,
                 };
                 if cmd != 0 {
